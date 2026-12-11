@@ -587,8 +587,8 @@ export const TopHeaderBar: React.FC<SharedHudProps> = ({
                 AI {ratedJourneyContext.opponentElo}
               </span>
             </button>
-            <span className="hidden lg:inline text-[11px] font-mono text-[#8E8779] border-l border-[#26362E] pl-2.5 whitespace-nowrap">
-              Coach Locked
+            <span className="hidden lg:inline text-[11px] font-mono text-[#C6923A] border-l border-[#26362E] pl-2.5 whitespace-nowrap">
+              Rated Coach
             </span>
           </div>
         ) : gameMode === 'ai' && (
@@ -888,16 +888,20 @@ export const TopHeaderBar: React.FC<SharedHudProps> = ({
             </button>
           )}
 
-          {/* Restore Tactical Coach Panel Pill when Hidden (Zen Board Mode, disabled during Rated Journey) */}
-          {!ratedJourneyContext && !isCoachPanelOpen && onToggleCoachPanel && (
+          {/* Restore Coach Panel Pill when Hidden (works for both Tactical Coach and Rated Coach) */}
+          {!isCoachPanelOpen && onToggleCoachPanel && (
             <button
               type="button"
               data-testid="hud-restore-coach-btn"
               onClick={onToggleCoachPanel}
-              title="Show Tactical Coach Panel"
+              title={
+                ratedJourneyContext
+                  ? 'Show Non-Spoiler Rated Coach Panel'
+                  : 'Show Tactical Coach Panel'
+              }
               className="h-[44px] px-3 rounded-xl border bg-[#262015] hover:bg-[#352C1B] border-[#C6923A]/70 text-[#EADBC8] flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 text-xs font-semibold whitespace-nowrap"
             >
-              <span>Show Coach</span>
+              <span>{ratedJourneyContext ? 'Show Rated Coach' : 'Show Coach'}</span>
             </button>
           )}
 
@@ -1173,11 +1177,12 @@ export const TopHeaderBar: React.FC<SharedHudProps> = ({
               {ratedJourneyContext && (
                 <div className="p-2.5 rounded-lg bg-[#13201A] border border-[#2F4A3B] space-y-1">
                   <div className="text-[11px] font-mono font-bold text-[#4ADE80]">
-                    Rated Journey Guardrails Active
+                    Rated Coach · Non-Spoiler Mode
                   </div>
                   <div className="text-[11px] text-[#A69F91] leading-snug">
-                    Opponent Elo ({ratedJourneyContext.opponentElo}), live Coach
-                    hints, and Eval Bar are locked to preserve rating accuracy.
+                    Opponent Elo ({ratedJourneyContext.opponentElo}), best-move
+                    arrows, and Eval Bar stay hidden to keep your rating honest.
+                    Retrospective mistake notes & Concept Hints remain active.
                   </div>
                 </div>
               )}

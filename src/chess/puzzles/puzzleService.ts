@@ -94,13 +94,29 @@ export async function prefetchNeighborBuckets(rating: number): Promise<void> {
   await Promise.all(bandsToLoad.map((b) => loadPuzzleBucket(b)));
 }
 
+function matchesPreferredThemes(
+  puzzle: ChessPuzzle,
+  preferredThemes?: string[]
+): boolean {
+  if (!preferredThemes || preferredThemes.length === 0) return true;
+  const normalizedTargets = preferredThemes.map((t) => t.toLowerCase());
+  return puzzle.themes.some((theme) => {
+    const lower = theme.toLowerCase();
+    return normalizedTargets.some(
+      (target) => lower.includes(target) || target.includes(lower)
+    );
+  });
+}
+
 /**
  * Selects an adaptive, non-repeating puzzle calibrated to player rating (+/- 75 to 150 points).
- * Prioritizes unplayed puzzles across the database before ever repeating.
+ * Prioritizes unplayed puzzles across the database before ever repeating, and optionally prioritizes
+ * puzzles matching Coach Diagnostic focus themes.
  */
 export async function fetchAdaptivePuzzle(
   userRating: number,
-  excludeId?: string
+  excludeId?: string,
+  preferredThemes?: string[]
 ): Promise<ChessPuzzle> {
   const primaryBand = getRatingBandForRating(userRating);
   const playedIds = loadPlayedPuzzleIds();
@@ -128,10 +144,50 @@ export async function fetchAdaptivePuzzle(
     pool = pool.filter((p) => p.id !== excludeId);
   }
 
+  const hasThemeFilter = Boolean(preferredThemes && preferredThemes.length > 0);
+  const themePool = hasThemeFilter
+    ? pool.filter((p) => matchesPreferredThemes(p, preferredThemes))
+    : [];
+
+  // Priority 0: If a Coach Focus theme is active, prioritize theme-matched unplayed puzzles
+  let candidates: ChessPuzzle[] = [];
+  if (hasThemeFilter) {
+    candidates = themePool.filter(
+      (p) => !playedIds.has(p.id) && Math.abs(p.rating - userRating) <= 220
+    );
+    if (candidates.length === 0 && themePool.length > 0) {
+      candidates = themePool.filter((p) => !playedIds.has(p.id));
+    }
+    if (candidates.length === 0) {
+      const allBuckets = await Promise.all(
+        ALL_RATING_BANDS.map((b) => loadPuzzleBucket(b))
+      );
+      const allThemeMatches = allBuckets
+        .flat()
+        .filter(
+          (p) => p.id !== excludeId && matchesPreferredThemes(p, preferredThemes)
+        );
+      const unplayedThemeMatches = allThemeMatches.filter(
+        (p) => !playedIds.has(p.id)
+      );
+      const source =
+        unplayedThemeMatches.length > 0 ? unplayedThemeMatches : allThemeMatches;
+      if (source.length > 0) {
+        source.sort(
+          (a, b) =>
+            Math.abs(a.rating - userRating) - Math.abs(b.rating - userRating)
+        );
+        candidates = source.slice(0, Math.min(5, source.length));
+      }
+    }
+  }
+
   // Priority 1: Unplayed puzzles within +/- 100 points of user rating
-  let candidates = pool.filter(
-    (p) => !playedIds.has(p.id) && Math.abs(p.rating - userRating) <= 100
-  );
+  if (candidates.length === 0) {
+    candidates = pool.filter(
+      (p) => !playedIds.has(p.id) && Math.abs(p.rating - userRating) <= 100
+    );
+  }
 
   // Priority 2: Unplayed puzzles within +/- 200 points
   if (candidates.length === 0) {
@@ -201,14 +257,21 @@ export async function fetchAdaptivePuzzle(
  */
 export async function fetchBucketPuzzle(
   band: RatingBand,
-  excludeId?: string
+  excludeId?: string,
+  preferredThemes?: string[]
 ): Promise<ChessPuzzle> {
   const bucket = await loadPuzzleBucket(band);
   const playedIds = loadPlayedPuzzleIds();
   const available = excludeId ? bucket.filter((p) => p.id !== excludeId) : bucket;
   const pool = available.length > 0 ? available : bucket;
 
-  const unplayed = pool.filter((p) => !playedIds.has(p.id));
+  const themeFiltered =
+    preferredThemes && preferredThemes.length > 0
+      ? pool.filter((p) => matchesPreferredThemes(p, preferredThemes))
+      : [];
+  const activePool = themeFiltered.length > 0 ? themeFiltered : pool;
+
+  const unplayed = activePool.filter((p) => !playedIds.has(p.id));
   if (unplayed.length > 0) {
     const chosen = unplayed[Math.floor(Math.random() * unplayed.length)];
     recordPlayedPuzzleId(chosen.id);
@@ -217,7 +280,7 @@ export async function fetchBucketPuzzle(
 
   // All played: pick least recently played in this bucket
   const lastPlayedMap = getPuzzleLastPlayedMap();
-  const sorted = [...pool].sort(
+  const sorted = [...activePool].sort(
     (a, b) => (lastPlayedMap.get(a.id) ?? 0) - (lastPlayedMap.get(b.id) ?? 0)
   );
   const pickPool = sorted.slice(0, Math.min(3, sorted.length));

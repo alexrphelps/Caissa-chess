@@ -11,7 +11,14 @@ import {
   MoveClassification,
 } from './gameReview';
 import { analyzeOpeningAndStrategy } from './openingBook';
-import { Color, GameState, StoredGameSession } from './types';
+import {
+  diagnoseRatedPlayerPly,
+  GamePhase,
+  LeakCategoryId,
+  MatchPhaseMetrics,
+  RatedDebriefMoment,
+} from './ratedCoach';
+import { Color, GameState, PromotionPieceType, Square, StoredGameSession } from './types';
 
 export const RATED_JOURNEY_STORAGE_KEY = 'caissa_rated_journey_profile';
 export const MIN_RATED_PLAYER_MOVES = 6;
@@ -134,12 +141,19 @@ export interface ScoredPlayerPly {
   color: Color;
   playedSan: string;
   bestSan: string;
+  bestFrom?: Square;
+  bestTo?: Square;
+  bestPromotion?: PromotionPieceType;
   centipawnLoss: number;
   deltaWinProb: number;
   classification: MoveClassification;
   isBookOrForced: boolean;
   isDecidedPosition: boolean;
   evalBeforeWhite: number;
+  phase?: GamePhase;
+  leakCategory?: LeakCategoryId | null;
+  conceptNote?: string;
+  undoNudge?: string;
 }
 
 export interface RatedMatchRecord {
@@ -159,9 +173,12 @@ export interface RatedMatchRecord {
   mistakes: number;
   undosUsed: number;
   undosAllowed: number;
+  coachHintsUsed?: number;
   playerMoves: number;
   totalPlies: number;
   sessionId?: string;
+  phaseStats?: MatchPhaseMetrics;
+  leakCounts?: Partial<Record<LeakCategoryId, number>>;
 }
 
 export interface RatedMatchResultSummary {
@@ -184,6 +201,7 @@ export interface RatedMatchResultSummary {
   playerMoves: number;
   undosUsed: number;
   undosAllowed: number;
+  coachHintsUsed: number;
   undoPenaltyPct: number;
   tierBefore: RankTierInfo;
   tierAfter: RankTierInfo;
@@ -195,6 +213,10 @@ export interface RatedMatchResultSummary {
   nextOpponentElo: number;
   nextColor: Color;
   sessionId?: string;
+  phaseStats: MatchPhaseMetrics;
+  leakCounts: Partial<Record<LeakCategoryId, number>>;
+  topLeakCategory: LeakCategoryId | null;
+  keyMistakes: RatedDebriefMoment[];
 }
 
 export interface RatedJourneyProfile {
@@ -469,18 +491,35 @@ export function scoreSinglePlayerPly(
     Math.sign(bestScoreForTurn) === Math.sign(playedScoreForTurn) &&
     Math.abs(playedScoreForTurn) > 400;
 
+  const diagnosis = diagnoseRatedPlayerPly({
+    stateBefore,
+    stateAfter,
+    plyIndex,
+    playedMove,
+    bestMove: topItem?.move,
+    classification,
+    centipawnLoss: Math.round(cpl),
+  });
+
   return {
     plyIndex,
     turnNumber,
     color: activeColor,
     playedSan,
     bestSan,
+    bestFrom: topItem?.move.from,
+    bestTo: topItem?.move.to,
+    bestPromotion: topItem?.move.promotion,
     centipawnLoss: Math.round(cpl),
     deltaWinProb,
     classification,
     isBookOrForced: isForced || isBookMove,
     isDecidedPosition: isAlreadyDecided,
     evalBeforeWhite,
+    phase: diagnosis.phase,
+    leakCategory: diagnosis.leakCategory,
+    conceptNote: diagnosis.conceptNote,
+    undoNudge: diagnosis.undoNudge,
   };
 }
 
@@ -757,9 +796,116 @@ export function calculateNextOpponentElo(params: {
   return roundToNearest25(newRating + offset);
 }
 
+function summarizeMatchDiagnostics(scoredPlies: ScoredPlayerPly[]): {
+  phaseStats: MatchPhaseMetrics;
+  leakCounts: Partial<Record<LeakCategoryId, number>>;
+  topLeakCategory: LeakCategoryId | null;
+  keyMistakes: RatedDebriefMoment[];
+} {
+  const phaseCpls: Record<GamePhase, number[]> = {
+    opening: [],
+    middlegame: [],
+    endgame: [],
+  };
+  const leakCounts: Partial<Record<LeakCategoryId, number>> = {};
+
+  for (const ply of scoredPlies) {
+    const phase: GamePhase =
+      ply.phase ??
+      (ply.plyIndex < 20 ? 'opening' : 'middlegame');
+    if (!ply.isDecidedPosition) {
+      phaseCpls[phase].push(ply.centipawnLoss);
+    }
+    if (
+      ply.leakCategory &&
+      (ply.classification === 'inaccuracy' ||
+        ply.classification === 'mistake' ||
+        ply.classification === 'blunder')
+    ) {
+      leakCounts[ply.leakCategory] = (leakCounts[ply.leakCategory] ?? 0) + 1;
+    }
+  }
+
+  const phaseStats: MatchPhaseMetrics = {
+    opening: {
+      accuracy:
+        phaseCpls.opening.length > 0
+          ? calculatePlayerAccuracy(phaseCpls.opening)
+          : null,
+      moves: phaseCpls.opening.length,
+    },
+    middlegame: {
+      accuracy:
+        phaseCpls.middlegame.length > 0
+          ? calculatePlayerAccuracy(phaseCpls.middlegame)
+          : null,
+      moves: phaseCpls.middlegame.length,
+    },
+    endgame: {
+      accuracy:
+        phaseCpls.endgame.length > 0
+          ? calculatePlayerAccuracy(phaseCpls.endgame)
+          : null,
+      moves: phaseCpls.endgame.length,
+    },
+  };
+
+  let topLeakCategory: LeakCategoryId | null = null;
+  let topLeakCount = 0;
+  for (const key of Object.keys(leakCounts) as LeakCategoryId[]) {
+    const c = leakCounts[key] ?? 0;
+    if (c > topLeakCount) {
+      topLeakCount = c;
+      topLeakCategory = key;
+    }
+  }
+
+  // Pick top 3 impactful mistakes/blunders (fallback to worst inaccuracies if none)
+  const severeCandidates = scoredPlies.filter(
+    (p) =>
+      !p.isBookOrForced &&
+      !p.isDecidedPosition &&
+      (p.classification === 'blunder' || p.classification === 'mistake')
+  );
+  const pool =
+    severeCandidates.length > 0
+      ? severeCandidates
+      : scoredPlies.filter(
+          (p) =>
+            !p.isBookOrForced &&
+            !p.isDecidedPosition &&
+            p.classification === 'inaccuracy' &&
+            p.centipawnLoss >= 100
+        );
+
+  const keyMistakes: RatedDebriefMoment[] = [...pool]
+    .sort((a, b) => b.centipawnLoss - a.centipawnLoss)
+    .slice(0, 3)
+    .sort((a, b) => a.plyIndex - b.plyIndex)
+    .map((p) => ({
+      plyIndex: p.plyIndex,
+      turnNumber: p.turnNumber,
+      color: p.color,
+      playedSan: p.playedSan,
+      bestSan: p.bestSan,
+      bestFrom: p.bestFrom,
+      bestTo: p.bestTo,
+      bestPromotion: p.bestPromotion,
+      centipawnLoss: p.centipawnLoss,
+      classification: p.classification,
+      phase: p.phase ?? (p.plyIndex < 20 ? 'opening' : 'middlegame'),
+      leakCategory: p.leakCategory ?? null,
+      conceptNote:
+        p.conceptNote ??
+        `Lost ${Math.round(p.centipawnLoss / 10) / 10} pawns of advantage on move ${p.turnNumber}.`,
+    }));
+
+  return { phaseStats, leakCounts, topLeakCategory, keyMistakes };
+}
+
 /**
  * Full hybrid rating update combining Glicko-2 outcome math, engine Move-Quality GPR,
- * progressive undo dampening, and adaptive next-opponent calculation.
+ * progressive undo/hint dampening, match diagnostics, and adaptive next-opponent calculation.
  */
 export function applyRatedMatchResult(
   profile: RatedJourneyProfile,
@@ -771,6 +917,7 @@ export function applyRatedMatchResult(
     scoredPlies: ScoredPlayerPly[];
     undosUsed: number;
     undosAllowed: number;
+    coachHintsUsed?: number;
     totalPlies: number;
     sessionId?: string;
     playedAt?: number;
@@ -787,6 +934,7 @@ export function applyRatedMatchResult(
     scoredPlies,
     undosUsed,
     undosAllowed,
+    coachHintsUsed = 0,
     totalPlies,
     sessionId,
     playedAt = Date.now(),
@@ -795,12 +943,14 @@ export function applyRatedMatchResult(
   const tierBefore = getRankTierForRating(profile.rating);
   const undosBefore = getUndoAllowanceForRating(profile.rating);
   const blunderAlertsBefore = isBlunderAlertEnabledForRating(profile.rating);
+  const safeHintsUsed = Math.max(0, Math.floor(coachHintsUsed));
 
   const metrics = computeGamePerformanceMetrics(
     scoredPlies,
     opponentElo,
     outcome
   );
+  const matchDiag = summarizeMatchDiagnostics(scoredPlies);
 
   // Short aborts (< 6 player moves on resignation) do not corrupt rating
   const playerMoves = scoredPlies.length;
@@ -828,6 +978,7 @@ export function applyRatedMatchResult(
       playerMoves,
       undosUsed,
       undosAllowed,
+      coachHintsUsed: safeHintsUsed,
       undoPenaltyPct: 0,
       tierBefore,
       tierAfter: tierBefore,
@@ -839,6 +990,10 @@ export function applyRatedMatchResult(
       nextOpponentElo: profile.nextOpponentElo,
       nextColor: profile.nextColor,
       sessionId,
+      phaseStats: matchDiag.phaseStats,
+      leakCounts: matchDiag.leakCounts,
+      topLeakCategory: matchDiag.topLeakCategory,
+      keyMistakes: matchDiag.keyMistakes,
     };
     return { updatedProfile: profile, summary };
   }
@@ -906,13 +1061,14 @@ export function applyRatedMatchResult(
     combinedDelta = Math.max(-maxDrawSwing, Math.min(maxDrawSwing, combinedDelta));
   }
 
-  // 3. Apply gentle Undo dampening to positive rating gains (12% per undo, max 36%)
+  // 3. Apply gentle lifeline dampening to positive rating gains (12% per Undo or Concept Hint, max 36%)
   const safeUndosUsed = Math.max(0, Math.floor(undosUsed));
+  const totalLifelinesUsed = safeUndosUsed + safeHintsUsed;
   let undoPenaltyPct = 0;
-  if (combinedDelta > 0 && safeUndosUsed > 0) {
+  if (combinedDelta > 0 && totalLifelinesUsed > 0) {
     const dampening = Math.min(
       MAX_UNDO_GAIN_DAMPENING,
-      safeUndosUsed * UNDO_GAIN_DAMPENING_PER_USE
+      totalLifelinesUsed * UNDO_GAIN_DAMPENING_PER_USE
     );
     undoPenaltyPct = Math.round(dampening * 100);
     combinedDelta = Math.max(
@@ -964,9 +1120,12 @@ export function applyRatedMatchResult(
     mistakes: metrics.mistakes,
     undosUsed: safeUndosUsed,
     undosAllowed,
+    coachHintsUsed: safeHintsUsed,
     playerMoves,
     totalPlies,
     sessionId,
+    phaseStats: matchDiag.phaseStats,
+    leakCounts: matchDiag.leakCounts,
   };
 
   const updatedProfile: RatedJourneyProfile = {
@@ -1012,6 +1171,7 @@ export function applyRatedMatchResult(
     playerMoves,
     undosUsed: safeUndosUsed,
     undosAllowed,
+    coachHintsUsed: safeHintsUsed,
     undoPenaltyPct,
     tierBefore,
     tierAfter,
@@ -1023,6 +1183,10 @@ export function applyRatedMatchResult(
     nextOpponentElo,
     nextColor,
     sessionId,
+    phaseStats: matchDiag.phaseStats,
+    leakCounts: matchDiag.leakCounts,
+    topLeakCategory: matchDiag.topLeakCategory,
+    keyMistakes: matchDiag.keyMistakes,
   };
 
   return { updatedProfile, summary };

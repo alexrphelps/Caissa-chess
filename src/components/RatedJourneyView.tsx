@@ -1,5 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import {
+  computeJourneyCoachDiagnostic,
+  getRatedCoachTier,
+} from '../chess/ratedCoach';
+import {
   getRankTierForRating,
   getStartingTierOption,
   getUndoAllowanceForRating,
@@ -23,6 +27,8 @@ interface RatedJourneyViewProps {
   isCalibrating: boolean;
   onSelectStartingTier: (tierId: StartingTierId, customElo?: number) => void;
   onStartNextMatch: () => void;
+  onStartCoachWarmup: (opponentElo: number) => void;
+  onStartFocusedPuzzles: (focusLabel: string, themes: string[], targetElo: number) => void;
   onRunSavedGamesCalibration: () => void;
   onResetJourney: () => void;
   onOpenMatchInReplay: (sessionId: string) => void;
@@ -49,6 +55,8 @@ export const RatedJourneyView: React.FC<RatedJourneyViewProps> = ({
   isCalibrating,
   onSelectStartingTier,
   onStartNextMatch,
+  onStartCoachWarmup,
+  onStartFocusedPuzzles,
   onRunSavedGamesCalibration,
   onResetJourney,
   onOpenMatchInReplay,
@@ -82,6 +90,14 @@ export const RatedJourneyView: React.FC<RatedJourneyViewProps> = ({
   const tierInfo = useMemo(
     () => getRankTierForRating(profile.rating),
     [profile.rating]
+  );
+  const coachTierInfo = useMemo(
+    () => getRatedCoachTier(profile.rating),
+    [profile.rating]
+  );
+  const coachDiagnostic = useMemo(
+    () => computeJourneyCoachDiagnostic(profile.history),
+    [profile.history]
   );
   const undoAllowance = getUndoAllowanceForRating(profile.rating);
   const blunderAlertsActive = isBlunderAlertEnabledForRating(profile.rating);
@@ -365,8 +381,8 @@ export const RatedJourneyView: React.FC<RatedJourneyViewProps> = ({
         </main>
 
         <div className="max-w-5xl w-full mx-auto pt-4 text-xs font-mono text-[#7F796C] text-center">
-          Live Tactical Coach arrows and Eval Bar stay hidden during Rated
-          matches · Full Post-Game Review unlocks after every match
+          Non-Spoiler Rated Coach tracks your mistakes & habits during play ·
+          Full Debrief & Mistake Drills unlock after every match
         </div>
       </div>
     );
@@ -541,22 +557,30 @@ export const RatedJourneyView: React.FC<RatedJourneyViewProps> = ({
               </div>
               <div className="text-xs text-[#A69F91] font-mono tabular-nums">
                 {undoAllowance}{' '}
-                {undoAllowance === 1 ? 'Undo' : 'Undos'} allowed ·{' '}
-                {blunderAlertsActive
-                  ? 'Blunder Alerts active'
-                  : 'Coach & Eval Bar locked'}
+                {undoAllowance === 1 ? 'Lifeline' : 'Lifelines'} (Undo / Concept
+                Hint) · {coachTierInfo.name}
               </div>
             </div>
 
-            <button
-              type="button"
-              data-testid="journey-play-next-btn"
-              onClick={onStartNextMatch}
-              className="w-full py-3.5 px-6 rounded-lg bg-[#C6923A] hover:bg-[#D4A048] active:bg-[#B5822D] text-[#111815] font-bold text-sm tracking-wide transition-colors cursor-pointer shadow-[0_6px_20px_rgba(198,146,58,0.26)] whitespace-nowrap text-center"
-            >
-              Play Match #{profile.gamesPlayed + 1} vs. {profile.nextOpponentElo}{' '}
-              Elo →
-            </button>
+            <div className="space-y-2">
+              <button
+                type="button"
+                data-testid="journey-play-next-btn"
+                onClick={onStartNextMatch}
+                className="w-full py-3.5 px-6 rounded-lg bg-[#C6923A] hover:bg-[#D4A048] active:bg-[#B5822D] text-[#111815] font-bold text-sm tracking-wide transition-colors cursor-pointer shadow-[0_6px_20px_rgba(198,146,58,0.26)] whitespace-nowrap text-center"
+              >
+                Play Match #{profile.gamesPlayed + 1} vs. {profile.nextOpponentElo}{' '}
+                Elo →
+              </button>
+              <button
+                type="button"
+                data-testid="journey-warmup-sparring-btn"
+                onClick={() => onStartCoachWarmup(profile.nextOpponentElo)}
+                className="w-full py-2.5 px-4 rounded-lg bg-[#1A2620] hover:bg-[#23342B] border border-[#32463B] text-xs font-semibold text-[#EADBC8] hover:text-[#F4EFE6] transition-colors cursor-pointer whitespace-nowrap text-center"
+              >
+                Warmup vs. {profile.nextOpponentElo} Elo with Full Coach (Unrated)
+              </button>
+            </div>
           </div>
         </section>
 
@@ -592,12 +616,217 @@ export const RatedJourneyView: React.FC<RatedJourneyViewProps> = ({
             </div>
           </div>
           <div className="p-4 rounded-xl bg-[#16201B] border border-[#26352E]">
-            <div className="text-xs text-[#A69F91]">Undo Allowance</div>
+            <div className="text-xs text-[#A69F91]">Coach Lifelines</div>
             <div
               data-testid="journey-undo-allowance-value"
               className="text-xl font-bold font-mono text-[#C6923A] tabular-nums mt-1"
             >
               {undoAllowance} / game
+            </div>
+          </div>
+        </section>
+
+        {/* Coach's Diagnostic: Phase Breakdown + Recurring Weaknesses + Targeted Practice */}
+        <section
+          data-testid="journey-coach-diagnostic"
+          className="p-5 sm:p-6 rounded-xl bg-[#16201B] border border-[#2C3E35] space-y-5"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-2 pb-4 border-b border-[#24332B]">
+            <div className="space-y-1">
+              <h2
+                className="text-xl font-bold text-[#F4EFE6]"
+                style={{ fontFamily: 'var(--font-display)' }}
+              >
+                Coach’s Diagnostic
+              </h2>
+              <p className="text-xs text-[#B8B1A3] leading-relaxed">
+                {coachDiagnostic.headlineSummary}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-[#A69F91] tabular-nums whitespace-nowrap shrink-0">
+              {coachDiagnostic.gamesAnalyzed > 0
+                ? `Last ${coachDiagnostic.gamesAnalyzed} rated ${
+                    coachDiagnostic.gamesAnalyzed === 1 ? 'match' : 'matches'
+                  }`
+                : 'Awaiting Match #1'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            {/* Left: Accuracy by Game Phase */}
+            <div className="lg:col-span-5 space-y-3">
+              <div className="flex items-baseline justify-between gap-2">
+                <span className="text-xs font-semibold text-[#F4EFE6]">
+                  Accuracy by Game Phase
+                </span>
+                {coachDiagnostic.weakestPhase && (
+                  <span className="text-[11px] font-mono text-[#FACC15]">
+                    Focus: {coachDiagnostic.weakestPhase.label}
+                  </span>
+                )}
+              </div>
+
+              <div className="space-y-3">
+                {coachDiagnostic.phases.map((p) => {
+                  const pct = p.accuracy ?? 0;
+                  const barColor =
+                    p.status === 'strong'
+                      ? 'bg-[#4ADE80]'
+                      : p.status === 'steady'
+                      ? 'bg-[#C6923A]'
+                      : p.status === 'focus'
+                      ? 'bg-[#F87171]'
+                      : 'bg-[#2C3C34]';
+                  const statusLabel =
+                    p.status === 'strong'
+                      ? 'Strong'
+                      : p.status === 'steady'
+                      ? 'Steady'
+                      : p.status === 'focus'
+                      ? 'Needs Work'
+                      : 'No data yet';
+                  return (
+                    <div key={p.phase} className="space-y-1.5">
+                      <div className="flex items-baseline justify-between gap-2 text-xs font-mono tabular-nums">
+                        <span className="text-[#F4EFE6] font-semibold">
+                          {p.label}
+                        </span>
+                        <span className="text-[#A69F91]">
+                          {p.accuracy !== null ? (
+                            <>
+                              <strong className="text-[#F4EFE6]">
+                                {p.accuracy}%
+                              </strong>{' '}
+                              · {statusLabel} ({p.moveCount} moves)
+                            </>
+                          ) : (
+                            statusLabel
+                          )}
+                        </span>
+                      </div>
+                      <div className="h-2 w-full rounded-full bg-[#101714] overflow-hidden border border-[#24322B]">
+                        <div
+                          className={`h-full transition-all duration-300 ${barColor}`}
+                          style={{ width: `${p.accuracy !== null ? pct : 0}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Right: Top Recurring Leak + Actionable Study Loop */}
+            <div className="lg:col-span-7 lg:border-l lg:border-[#24332B] lg:pl-6 space-y-4">
+              {coachDiagnostic.primaryLeak ? (
+                <>
+                  <div className="space-y-1.5">
+                    <div className="flex items-baseline justify-between gap-2 flex-wrap">
+                      <span className="text-xs font-mono text-[#C6923A] font-semibold">
+                        #1 Improvement Opportunity
+                      </span>
+                      <span className="text-xs font-mono text-[#A69F91] tabular-nums">
+                        {coachDiagnostic.primaryLeak.count}{' '}
+                        {coachDiagnostic.primaryLeak.count === 1
+                          ? 'slip'
+                          : 'slips'}{' '}
+                        · {coachDiagnostic.primaryLeak.sharePct}% of tracked
+                        mistakes
+                      </span>
+                    </div>
+                    <h3
+                      data-testid="journey-primary-leak-title"
+                      className="text-lg font-bold text-[#F4EFE6]"
+                      style={{ fontFamily: 'var(--font-display)' }}
+                    >
+                      {coachDiagnostic.primaryLeak.label}
+                    </h3>
+                    <p className="text-xs text-[#D6CFC2] leading-relaxed">
+                      {coachDiagnostic.primaryLeak.studyTip}
+                    </p>
+                  </div>
+
+                  {/* Secondary leaks list (clean typographic row, no pills) */}
+                  {coachDiagnostic.topLeaks.length > 1 && (
+                    <div className="pt-2 border-t border-[#223029] text-xs font-mono text-[#A69F91] tabular-nums flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <span className="text-[#8E8779]">Also watch:</span>
+                      {coachDiagnostic.topLeaks.slice(1, 4).map((leak) => (
+                        <span key={leak.category} className="text-[#D6CFC2]">
+                          {leak.shortLabel} ({leak.count})
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Direct Training Actions */}
+                  <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                    <button
+                      type="button"
+                      data-testid="journey-drill-focus-puzzles-btn"
+                      onClick={() =>
+                        onStartFocusedPuzzles(
+                          coachDiagnostic.primaryLeak!.puzzleFocusLabel,
+                          coachDiagnostic.primaryLeak!.puzzleThemes,
+                          profile.rating
+                        )
+                      }
+                      className="px-4 py-2.5 rounded-lg bg-[#1C3829] hover:bg-[#254A36] border border-[#4ADE80]/60 text-xs font-bold text-[#F4EFE6] transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      Drill {coachDiagnostic.primaryLeak.shortLabel} Puzzles →
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="journey-diagnostic-warmup-btn"
+                      onClick={() =>
+                        onStartCoachWarmup(profile.nextOpponentElo)
+                      }
+                      className="px-4 py-2.5 rounded-lg bg-[#202E27] hover:bg-[#2A3C33] border border-[#384D42] text-xs font-semibold text-[#EADBC8] transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      Practice vs. AI {profile.nextOpponentElo} (Full Coach)
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <div className="space-y-3">
+                  <div className="space-y-1">
+                    <div className="text-xs font-mono text-[#C6923A] font-semibold">
+                      Personal Coaching Plan
+                    </div>
+                    <p className="text-xs text-[#D6CFC2] leading-relaxed">
+                      Every rated match automatically grades your Opening,
+                      Middlegame, and Endgame accuracy and categorizes any
+                      blunders (hanging pieces, missed tactics, king safety, or
+                      opening discipline) so you always know what to train next.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <button
+                      type="button"
+                      data-testid="journey-drill-focus-puzzles-btn"
+                      onClick={() =>
+                        onStartFocusedPuzzles(
+                          'Core Tactics & Piece Safety',
+                          ['Hanging Piece', 'Fork', 'Pin', 'Back-Rank'],
+                          profile.rating
+                        )
+                      }
+                      className="px-4 py-2.5 rounded-lg bg-[#1C3829] hover:bg-[#254A36] border border-[#4ADE80]/60 text-xs font-bold text-[#F4EFE6] transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      Warm Up with Tactical Puzzles →
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="journey-diagnostic-warmup-btn"
+                      onClick={() =>
+                        onStartCoachWarmup(profile.nextOpponentElo)
+                      }
+                      className="px-4 py-2.5 rounded-lg bg-[#202E27] hover:bg-[#2A3C33] border border-[#384D42] text-xs font-semibold text-[#EADBC8] transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      Warmup vs. AI {profile.nextOpponentElo} (Full Coach)
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </section>
@@ -735,10 +964,10 @@ export const RatedJourneyView: React.FC<RatedJourneyViewProps> = ({
                 className="text-lg font-bold text-[#F4EFE6]"
                 style={{ fontFamily: 'var(--font-display)' }}
               >
-                Undo Allowance Ladder
+                Coach Lifeline Ladder
               </h2>
               <p className="text-xs text-[#A69F91]">
-                Beginner takebacks reduce automatically as your Elo climbs
+                Shared Undos & Concept Hints taper off automatically as your Elo climbs
               </p>
             </div>
 
@@ -761,7 +990,7 @@ export const RatedJourneyView: React.FC<RatedJourneyViewProps> = ({
                   >
                     <div className="min-w-0">
                       <div className="text-xs font-mono font-bold tabular-nums">
-                        {step.undos} {step.undos === 1 ? 'Undo' : 'Undos'} / game
+                        {step.undos} {step.undos === 1 ? 'Lifeline' : 'Lifelines'} / game
                         {isCurrent && (
                           <span className="ml-2 text-[#C6923A] font-semibold">
                             · Current

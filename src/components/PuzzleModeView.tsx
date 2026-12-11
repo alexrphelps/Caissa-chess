@@ -77,6 +77,13 @@ import {
   Zap,
 } from 'lucide-react';
 
+export interface PuzzleCoachFocus {
+  label: string;
+  themes: string[];
+  targetElo?: number;
+  returnLabel?: string;
+}
+
 interface PuzzleModeViewProps {
   onExit: () => void;
   isMuted: boolean;
@@ -84,6 +91,8 @@ interface PuzzleModeViewProps {
   uiPrefs?: UILayoutPreferences;
   onUpdateUiPrefs?: (patch: Partial<UILayoutPreferences>, persist?: boolean) => void;
   onOpenBoardCustomizer?: () => void;
+  coachFocus?: PuzzleCoachFocus | null;
+  onClearCoachFocus?: () => void;
 }
 
 const SETUP_MOVE_DELAY_MS = 400;
@@ -96,7 +105,13 @@ export const PuzzleModeView: React.FC<PuzzleModeViewProps> = ({
   uiPrefs = DEFAULT_UI_LAYOUT_PREFERENCES,
   onUpdateUiPrefs,
   onOpenBoardCustomizer,
+  coachFocus = null,
+  onClearCoachFocus,
 }) => {
+  const coachFocusRef = useRef<PuzzleCoachFocus | null>(coachFocus);
+  useEffect(() => {
+    coachFocusRef.current = coachFocus;
+  }, [coachFocus]);
   // Responsive arena measurement for Puzzle Mode board auto-fit
   const puzzleArenaRef = useRef<HTMLElement | null>(null);
   const [puzzleArenaSize, setPuzzleArenaSize] = useState<{
@@ -310,13 +325,15 @@ export const PuzzleModeView: React.FC<PuzzleModeViewProps> = ({
       setIsReplayingPast(false);
 
       const tier = explicitTier ?? tierOverrideRef.current;
-      const rating = playerStatsRef.current.rating;
+      const activeFocus = coachFocusRef.current;
+      const rating = activeFocus?.targetElo ?? playerStatsRef.current.rating;
+      const focusThemes = activeFocus?.themes;
 
       let puzzle: ChessPuzzle;
       if (tier === 'adaptive') {
-        puzzle = await fetchAdaptivePuzzle(rating, excludeId);
+        puzzle = await fetchAdaptivePuzzle(rating, excludeId, focusThemes);
       } else {
-        puzzle = await fetchBucketPuzzle(tier, excludeId);
+        puzzle = await fetchBucketPuzzle(tier, excludeId, focusThemes);
       }
 
       setCurrentPuzzle(puzzle);
@@ -910,17 +927,40 @@ export const PuzzleModeView: React.FC<PuzzleModeViewProps> = ({
           <button
             type="button"
             onClick={onExit}
-            aria-label="Exit Puzzle Mode to Match"
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#212E27] hover:bg-[#2B3B32] border border-[#34463C] text-xs font-semibold text-[#D6CFC2] hover:text-[#F4EFE6] transition-colors cursor-pointer"
+            aria-label={`Exit Puzzle Mode to ${coachFocus?.returnLabel ?? 'Match'}`}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#212E27] hover:bg-[#2B3B32] border border-[#34463C] text-xs font-semibold text-[#D6CFC2] hover:text-[#F4EFE6] transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
-            <span>← Match</span>
+            <span>← {coachFocus?.returnLabel ?? 'Match'}</span>
           </button>
 
-          <div className="flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-[#C6923A] animate-pulse" />
+          <div className="flex flex-wrap items-center gap-2">
             <h1 className="text-sm sm:text-base font-bold font-serif tracking-wide text-[#F4EFE6]">
               Infinite Tactical Puzzles
             </h1>
+            {coachFocus && (
+              <div
+                data-testid="puzzle-coach-focus-banner"
+                className="flex items-center gap-2 pl-2 ml-1 border-l border-[#34463C] text-xs"
+              >
+                <span className="font-mono text-[#C6923A] font-semibold whitespace-nowrap">
+                  Coach Focus: {coachFocus.label}
+                </span>
+                {onClearCoachFocus && (
+                  <button
+                    type="button"
+                    data-testid="puzzle-clear-focus-btn"
+                    onClick={() => {
+                      coachFocusRef.current = null;
+                      onClearCoachFocus();
+                      loadNextPuzzle(currentPuzzle?.id);
+                    }}
+                    className="px-2 py-0.5 rounded bg-[#212E27] hover:bg-[#2B3B32] border border-[#34463C] text-[11px] text-[#D6CFC2] hover:text-[#F4EFE6] cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    Clear Focus
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         </div>
 

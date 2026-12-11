@@ -1,5 +1,9 @@
 import React from 'react';
 import { calculateMaterialBalance } from '../chess/engine';
+import {
+  LEAK_CATEGORY_META,
+  RatedDebriefMoment,
+} from '../chess/ratedCoach';
 import { RatedMatchResultSummary } from '../chess/ratedJourney';
 import { Color, GameMode, GameState, ShellState } from '../chess/types';
 
@@ -21,6 +25,7 @@ interface StatusModalProps {
   onOpenInReplay?: () => void;
   onNextRatedMatch?: () => void;
   onOpenJourneyHub?: () => void;
+  onPracticeMistakes?: (mistakes: RatedDebriefMoment[], startIndex?: number) => void;
 }
 
 export const StatusModal: React.FC<StatusModalProps> = ({
@@ -41,6 +46,7 @@ export const StatusModal: React.FC<StatusModalProps> = ({
   onOpenInReplay,
   onNextRatedMatch,
   onOpenJourneyHub,
+  onPracticeMistakes,
 }) => {
   if (shellState !== 'paused' && shellState !== 'gameover') {
     return null;
@@ -207,8 +213,8 @@ export const StatusModal: React.FC<StatusModalProps> = ({
       aria-label={outcomeTitle}
       className="fixed inset-0 z-40 bg-[#0B100E]/80 flex items-center justify-center p-4 overflow-y-auto"
     >
-      <div className="w-full max-w-md bg-[#17211C] border-2 border-[#C6923A] rounded-xl p-6 shadow-[0_24px_60px_rgba(0,0,0,0.85)] space-y-5 text-center my-auto">
-        <div className="space-y-1.5">
+      <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto bg-[#17211C] border-2 border-[#C6923A] rounded-xl p-5 shadow-[0_24px_60px_rgba(0,0,0,0.85)] space-y-4 text-center my-auto">
+        <div className="space-y-1">
           <span className="text-xs font-mono uppercase tracking-[0.2em] text-[#C6923A]">
             {outcomeKicker}
           </span>
@@ -338,23 +344,124 @@ export const StatusModal: React.FC<StatusModalProps> = ({
                     </div>
                   </div>
                   <div className="py-1.5 px-2 rounded bg-[#17221C]">
-                    <div className="text-[10px] text-[#8E8779]">UNDOS USED</div>
+                    <div className="text-[10px] text-[#8E8779]">LIFELINES</div>
                     <div className="text-xs font-bold text-[#C6923A] mt-0.5">
-                      {ratedMatchSummary.undosUsed}/
+                      {ratedMatchSummary.undosUsed + ratedMatchSummary.coachHintsUsed}/
                       {ratedMatchSummary.undosAllowed}
                     </div>
                   </div>
                 </div>
 
-                <div className="text-[11px] text-[#A69F91] font-mono tabular-nums flex items-center justify-between gap-2">
+                <div className="text-[11px] text-[#A69F91] font-mono tabular-nums flex flex-wrap items-center justify-between gap-2">
                   <span>
                     Blunders: {ratedMatchSummary.blunders} · Mistakes:{' '}
                     {ratedMatchSummary.mistakes}
+                    {ratedMatchSummary.coachHintsUsed > 0
+                      ? ` · Hints: ${ratedMatchSummary.coachHintsUsed}`
+                      : ''}
                   </span>
                   {ratedMatchSummary.undoPenaltyPct > 0 && (
                     <span className="text-[#FACC15]">
-                      -{ratedMatchSummary.undoPenaltyPct}% undo dampening
+                      -{ratedMatchSummary.undoPenaltyPct}% lifeline dampening
                     </span>
+                  )}
+                </div>
+
+                {/* Inline Match Coach Debrief: Phase Accuracy + Top Mistakes */}
+                <div
+                  data-testid="rated-match-coach-debrief"
+                  className="pt-2.5 border-t border-[#223029] space-y-2.5"
+                >
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#F4EFE6]">
+                      Coach Debrief
+                    </span>
+                    <span className="text-[11px] font-mono text-[#A69F91] tabular-nums">
+                      Open{' '}
+                      <strong className="text-[#F4EFE6]">
+                        {ratedMatchSummary.phaseStats.opening.accuracy !== null
+                          ? `${ratedMatchSummary.phaseStats.opening.accuracy}%`
+                          : '—'}
+                      </strong>{' '}
+                      · Mid{' '}
+                      <strong className="text-[#F4EFE6]">
+                        {ratedMatchSummary.phaseStats.middlegame.accuracy !==
+                        null
+                          ? `${ratedMatchSummary.phaseStats.middlegame.accuracy}%`
+                          : '—'}
+                      </strong>{' '}
+                      · End{' '}
+                      <strong className="text-[#F4EFE6]">
+                        {ratedMatchSummary.phaseStats.endgame.accuracy !== null
+                          ? `${ratedMatchSummary.phaseStats.endgame.accuracy}%`
+                          : '—'}
+                      </strong>
+                    </span>
+                  </div>
+
+                  {ratedMatchSummary.keyMistakes.length > 0 ? (
+                    <div className="space-y-1.5">
+                      {ratedMatchSummary.keyMistakes.map((mistake, idx) => {
+                        const leakShort = mistake.leakCategory
+                          ? LEAK_CATEGORY_META[mistake.leakCategory].shortLabel
+                          : null;
+                        return (
+                          <div
+                            key={`${mistake.plyIndex}_${idx}`}
+                            className="px-2.5 py-2 rounded-lg bg-[#17221C] border border-[#27382F] flex items-start justify-between gap-2.5"
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="text-[11px] font-mono tabular-nums flex flex-wrap items-center gap-x-1.5">
+                                <span className="font-bold text-[#F4EFE6]">
+                                  Move {mistake.turnNumber} · {mistake.playedSan}
+                                </span>
+                                <span
+                                  className={
+                                    mistake.classification === 'blunder'
+                                      ? 'text-[#F87171] font-semibold'
+                                      : 'text-[#FB923C] font-semibold'
+                                  }
+                                >
+                                  {mistake.classification === 'blunder'
+                                    ? 'Blunder'
+                                    : mistake.classification === 'mistake'
+                                    ? 'Mistake'
+                                    : 'Inaccuracy'}
+                                </span>
+                                {leakShort && (
+                                  <span className="text-[#8E8779]">
+                                    · {leakShort}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-[#B8B1A3] leading-snug">
+                                {mistake.conceptNote}
+                              </p>
+                            </div>
+                            {onPracticeMistakes && (
+                              <button
+                                type="button"
+                                data-testid={`debrief-retry-mistake-${idx}`}
+                                onClick={() =>
+                                  onPracticeMistakes(
+                                    ratedMatchSummary.keyMistakes,
+                                    idx
+                                  )
+                                }
+                                className="px-2.5 py-1 rounded bg-[#23352B] hover:bg-[#2E4639] border border-[#4ADE80]/45 text-[11px] font-semibold text-[#4ADE80] cursor-pointer whitespace-nowrap shrink-0 mt-0.5"
+                              >
+                                Retry
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="text-[11px] text-[#4ADE80] leading-snug">
+                      Clean game — zero major tactical blunders spotted by the
+                      Coach.
+                    </div>
                   )}
                 </div>
 
@@ -369,7 +476,7 @@ export const StatusModal: React.FC<StatusModalProps> = ({
                     )}
                     {ratedMatchSummary.undoBudgetChanged && (
                       <div className="text-[#C6923A] font-mono text-[11px] tabular-nums">
-                        Undo allowance adjusted: {ratedMatchSummary.undosBefore}{' '}
+                        Lifeline allowance adjusted: {ratedMatchSummary.undosBefore}{' '}
                         → {ratedMatchSummary.undosAfter} per game
                       </div>
                     )}
@@ -385,7 +492,25 @@ export const StatusModal: React.FC<StatusModalProps> = ({
           </div>
         )}
 
-        <div className="space-y-2.5">
+        <div className="space-y-2">
+          {isRatedJourneyGame &&
+            ratedMatchSummary &&
+            !ratedMatchSummary.wasAbortedTooShort &&
+            ratedMatchSummary.keyMistakes.length > 0 &&
+            onPracticeMistakes && (
+              <button
+                type="button"
+                data-testid="gameover-practice-mistakes-btn"
+                onClick={() =>
+                  onPracticeMistakes(ratedMatchSummary.keyMistakes, 0)
+                }
+                className="w-full py-2.5 px-5 rounded-lg bg-[#1C3829] hover:bg-[#244A35] border-2 border-[#4ADE80]/70 text-[#F4EFE6] font-bold text-sm transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                Practice My Mistakes ({ratedMatchSummary.keyMistakes.length}{' '}
+                {ratedMatchSummary.keyMistakes.length === 1 ? 'Drill' : 'Drills'}
+                ) →
+              </button>
+            )}
           {isRatedJourneyGame && onNextRatedMatch ? (
             <button
               type="button"
@@ -393,7 +518,7 @@ export const StatusModal: React.FC<StatusModalProps> = ({
               data-testid="gameover-next-rated-btn"
               disabled={isScoringRatedMatch}
               onClick={onNextRatedMatch}
-              className="w-full py-3 px-5 rounded-lg bg-[#C6923A] hover:bg-[#D4A048] disabled:opacity-60 text-[#111815] font-bold text-sm transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              className="w-full py-2.5 px-5 rounded-lg bg-[#C6923A] hover:bg-[#D4A048] disabled:opacity-60 text-[#111815] font-bold text-sm transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               {ratedMatchSummary
                 ? `Next Match · vs. AI ${ratedMatchSummary.nextOpponentElo} Elo (${
@@ -406,65 +531,75 @@ export const StatusModal: React.FC<StatusModalProps> = ({
               type="button"
               data-start="true"
               onClick={onNewGame}
-              className="w-full py-3 px-5 rounded-lg bg-[#C6923A] hover:bg-[#D4A048] text-[#111815] font-bold text-sm transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              className="w-full py-2.5 px-5 rounded-lg bg-[#C6923A] hover:bg-[#D4A048] text-[#111815] font-bold text-sm transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               Play Again
             </button>
           )}
-          {isRatedJourneyGame && onOpenJourneyHub && (
-            <button
-              type="button"
-              data-testid="gameover-journey-hub-btn"
-              onClick={onOpenJourneyHub}
-              className="w-full py-2.5 px-4 rounded-lg bg-[#1D2B24] hover:bg-[#273930] border border-[#4ADE80]/50 text-xs font-semibold text-[#4ADE80] transition-colors cursor-pointer whitespace-nowrap"
-            >
-              Open Rated Journey Hub
-            </button>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {isRatedJourneyGame && onOpenJourneyHub && (
+              <button
+                type="button"
+                data-testid="gameover-journey-hub-btn"
+                onClick={onOpenJourneyHub}
+                className="py-2 px-3 rounded-lg bg-[#1D2B24] hover:bg-[#273930] border border-[#4ADE80]/50 text-xs font-semibold text-[#4ADE80] transition-colors cursor-pointer whitespace-nowrap"
+              >
+                Journey Hub
+              </button>
+            )}
+            {onOpenGameReview && (
+              <button
+                type="button"
+                data-testid="gameover-review-btn"
+                onClick={onOpenGameReview}
+                className={`py-2 px-3 rounded-lg bg-[#16291F] hover:bg-[#1E382A] border border-[#22C55E]/60 text-xs font-bold text-[#22C55E] hover:text-[#4ADE80] transition-colors cursor-pointer whitespace-nowrap ${
+                  !(isRatedJourneyGame && onOpenJourneyHub) ? 'sm:col-span-2' : ''
+                }`}
+              >
+                Review Match & Accuracies
+              </button>
+            )}
+          </div>
+          {(onOpenInReplay || onOpenSavedGames) && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {onOpenInReplay && (
+                <button
+                  type="button"
+                  data-testid="gameover-open-replay-btn"
+                  onClick={onOpenInReplay}
+                  className={`py-2 px-3 rounded-lg bg-[#1D2922] hover:bg-[#25352C] border border-[#C6923A]/55 text-xs font-semibold text-[#F4EFE6] transition-colors cursor-pointer whitespace-nowrap ${
+                    !onOpenSavedGames ? 'sm:col-span-2' : ''
+                  }`}
+                >
+                  Replay Studio
+                </button>
+              )}
+              {onOpenSavedGames && (
+                <button
+                  type="button"
+                  data-testid="gameover-saved-archive-btn"
+                  onClick={onOpenSavedGames}
+                  className={`py-2 px-3 rounded-lg bg-[#1D2922] hover:bg-[#25352C] border border-[#3A4E42] text-xs font-semibold text-[#EADBC8] hover:text-[#F4EFE6] transition-colors cursor-pointer whitespace-nowrap ${
+                    !onOpenInReplay ? 'sm:col-span-2' : ''
+                  }`}
+                >
+                  Save to Archive / PGN
+                </button>
+              )}
+            </div>
           )}
-          {onOpenGameReview && (
-            <button
-              type="button"
-              data-testid="gameover-review-btn"
-              onClick={onOpenGameReview}
-              className="w-full py-2.5 px-4 rounded-lg bg-[#16291F] hover:bg-[#1E382A] border-2 border-[#22C55E]/60 text-xs font-bold text-[#22C55E] hover:text-[#4ADE80] transition-colors cursor-pointer flex items-center justify-center gap-1.5 shadow-sm"
-            >
-              <span>📊</span>
-              <span>Review Match & Accuracies</span>
-            </button>
-          )}
-          {onOpenInReplay && (
-            <button
-              type="button"
-              data-testid="gameover-open-replay-btn"
-              onClick={onOpenInReplay}
-              className="w-full py-2.5 px-4 rounded-lg bg-[#1D2922] hover:bg-[#25352C] border border-[#C6923A]/60 text-xs font-semibold text-[#F4EFE6] transition-colors cursor-pointer flex items-center justify-center gap-1.5"
-            >
-              <span>Open in Replay Studio</span>
-            </button>
-          )}
-          {onOpenSavedGames && (
-            <button
-              type="button"
-              data-testid="gameover-saved-archive-btn"
-              onClick={onOpenSavedGames}
-              className="w-full py-2.5 px-4 rounded-lg bg-[#1D2922] hover:bg-[#25352C] border border-[#3A4E42] text-xs font-semibold text-[#EADBC8] hover:text-[#F4EFE6] transition-colors cursor-pointer flex items-center justify-center gap-1.5"
-            >
-              <span className="text-[#C6923A]">📁</span>
-              <span>Save Match to Archive / PGN</span>
-            </button>
-          )}
-          <div className="grid grid-cols-2 gap-2.5">
+          <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
               onClick={onInspectBoard}
-              className="py-2.5 px-4 rounded-lg bg-[#212E27] hover:bg-[#2B3B32] border border-[#34463C] text-xs font-semibold text-[#F4EFE6] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              className="py-2 px-3 rounded-lg bg-[#212E27] hover:bg-[#2B3B32] border border-[#34463C] text-xs font-semibold text-[#F4EFE6] transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               Inspect Final Board
             </button>
             <button
               type="button"
               onClick={onReturnToTitle}
-              className="py-2.5 px-4 rounded-lg bg-[#212E27] hover:bg-[#2B3B32] border border-[#34463C] text-xs font-semibold text-[#D6CFC2] hover:text-[#F4EFE6] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              className="py-2 px-3 rounded-lg bg-[#212E27] hover:bg-[#2B3B32] border border-[#34463C] text-xs font-semibold text-[#D6CFC2] hover:text-[#F4EFE6] transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               Title Screen
             </button>

@@ -68,6 +68,11 @@ import {
   TurningPoint,
 } from './chess/gameReview';
 import {
+  generateRatedConceptHint,
+  RatedConceptHint,
+  RatedDebriefMoment,
+} from './chess/ratedCoach';
+import {
   applyRatedMatchResult,
   clearJourneyProfile,
   createInitialJourneyProfile,
@@ -130,7 +135,8 @@ import {
   UnderBoardPlayerStrip,
 } from './components/GameHud';
 import { MasterGamesModal } from './components/MasterGamesModal';
-import { PuzzleModeView } from './components/PuzzleModeView';
+import { PuzzleCoachFocus, PuzzleModeView } from './components/PuzzleModeView';
+import { RatedCoachPanel } from './components/RatedCoachPanel';
 import { RatedJourneyView } from './components/RatedJourneyView';
 import { ReplayModeView } from './components/ReplayModeView';
 import { SavedGamesModal } from './components/SavedGamesModal';
@@ -217,10 +223,24 @@ export default function App() {
       ? activeSession.ratedJourney.undosUsed
       : 0
   );
+  const [ratedCoachHintsUsed, setRatedCoachHintsUsed] = useState<number>(0);
+  const [ratedScoredPlies, setRatedScoredPlies] = useState<ScoredPlayerPly[]>(
+    []
+  );
+  const [activeRatedConceptHint, setActiveRatedConceptHint] =
+    useState<RatedConceptHint | null>(null);
+  const [ratedUndoNudge, setRatedUndoNudge] = useState<string | null>(null);
+  const [puzzleCoachFocus, setPuzzleCoachFocus] =
+    useState<PuzzleCoachFocus | null>(null);
+  const [puzzleReturnShell, setPuzzleReturnShell] = useState<
+    'title' | 'journey'
+  >('title');
   const [ratedBlunderAlert, setRatedBlunderAlert] = useState<{
     plyIndex: number;
     turnNumber: number;
     playedSan: string;
+    conceptNote?: string;
+    undoNudge?: string;
   } | null>(null);
   const [ratedMatchSummary, setRatedMatchSummary] =
     useState<RatedMatchResultSummary | null>(null);
@@ -480,8 +500,9 @@ export default function App() {
     };
   }, [shellState]);
 
-  // Effective coach & eval bar visibility (strictly locked off during Rated Journey matches)
-  const effectiveCoachPanelOpen = !isRatedJourneyGame && uiPrefs.isCoachPanelOpen;
+  // Effective coach & eval bar visibility:
+  // Non-spoiler RatedCoachPanel stays available during Rated Journey while Eval Bar & best-move arrows remain strictly off.
+  const effectiveCoachPanelOpen = uiPrefs.isCoachPanelOpen;
   const effectiveShowEvalBar = !isRatedJourneyGame && uiPrefs.showEvalBar;
 
   // Split-pane geometry: side-by-side on desktop & zoomed desktop (>= 940px), stacked on narrow/mobile
@@ -860,6 +881,9 @@ export default function App() {
     stateBefore: GameState;
     solved: boolean;
     hintRevealed: boolean;
+    queue?: TurningPoint[];
+    queueIndex?: number;
+    fromRatedDebrief?: boolean;
   } | null>(null);
 
   const isPreviewingHistory =
@@ -982,6 +1006,110 @@ export default function App() {
     },
     [stateStack, showToast]
   );
+
+  const handlePracticeRatedMistakes = useCallback(
+    (mistakes: RatedDebriefMoment[], startIndex = 0) => {
+      const turningPoints: TurningPoint[] = [];
+      for (const m of mistakes) {
+        const stateBefore = stateStack[m.plyIndex];
+        if (!stateBefore) continue;
+        const legal = generateLegalMoves(stateBefore);
+        const resolvedBestMove =
+          (m.bestFrom &&
+            m.bestTo &&
+            legal.find(
+              (mv) =>
+                mv.from === m.bestFrom &&
+                mv.to === m.bestTo &&
+                mv.promotion === m.bestPromotion
+            )) ??
+          legal[0];
+        if (!resolvedBestMove) continue;
+        turningPoints.push({
+          plyIndex: m.plyIndex,
+          turnNumber: m.turnNumber,
+          color: m.color,
+          playedSan: m.playedSan,
+          bestSan: m.bestSan,
+          bestMove: resolvedBestMove,
+          centipawnLoss: m.centipawnLoss,
+          classification: m.classification,
+          title: `Move ${m.turnNumber} · ${m.playedSan}`,
+          description: m.conceptNote,
+        });
+      }
+
+      if (turningPoints.length === 0) {
+        showToast('Unable to load mistake positions for this match');
+        return;
+      }
+
+      const safeIdx = Math.max(
+        0,
+        Math.min(startIndex, turningPoints.length - 1)
+      );
+      const first = turningPoints[safeIdx];
+      const stateBefore = stateStack[first.plyIndex];
+      if (!stateBefore) return;
+
+      setIsGameReviewOpen(false);
+      setInspectingGameOverBoard(false);
+      setPreviewPly(null);
+      setSelectedSquare(null);
+      setPendingPromotion(null);
+      setPlannedArrows([]);
+      setShellState('playing');
+      document.body.dataset.state = 'playing';
+      setRetryBlunderSession({
+        turningPoint: first,
+        originalPly: first.plyIndex,
+        stateBefore,
+        solved: false,
+        hintRevealed: false,
+        queue: turningPoints,
+        queueIndex: safeIdx,
+        fromRatedDebrief: true,
+      });
+      showToast(
+        `Mistake Drill ${safeIdx + 1}/${turningPoints.length} · Move ${first.turnNumber}`
+      );
+    },
+    [stateStack, showToast]
+  );
+
+  const handleAdvanceMistakeDrill = useCallback(() => {
+    if (
+      !retryBlunderSession?.queue ||
+      retryBlunderSession.queueIndex === undefined
+    ) {
+      return;
+    }
+    const nextIdx = retryBlunderSession.queueIndex + 1;
+    if (nextIdx >= retryBlunderSession.queue.length) {
+      setRetryBlunderSession(null);
+      setShellState('gameover');
+      document.body.dataset.state = 'gameover';
+      return;
+    }
+    const nextTp = retryBlunderSession.queue[nextIdx];
+    const nextStateBefore = stateStack[nextTp.plyIndex];
+    if (!nextStateBefore) return;
+    setSelectedSquare(null);
+    setPendingPromotion(null);
+    setRetryBlunderSession({
+      turningPoint: nextTp,
+      originalPly: nextTp.plyIndex,
+      stateBefore: nextStateBefore,
+      solved: false,
+      hintRevealed: false,
+      queue: retryBlunderSession.queue,
+      queueIndex: nextIdx,
+      fromRatedDebrief: retryBlunderSession.fromRatedDebrief,
+    });
+    showToast(
+      `Mistake Drill ${nextIdx + 1}/${retryBlunderSession.queue.length} · Move ${nextTp.turnNumber}`
+    );
+  }, [retryBlunderSession, stateStack, showToast]);
 
   const aiAbortRef = useRef<AbortController | null>(null);
   const gameOverTimeoutRef = useRef<number | null>(null);
@@ -1184,6 +1312,7 @@ export default function App() {
       const oppElo = ratedMatchOpponentElo;
       const side = playerColor;
       const usedUndos = ratedUndosUsed;
+      const usedHints = ratedCoachHintsUsed;
       const allowedUndos = ratedUndosAllowed;
       const oppProfile = createRatedOpponentProfileFromElo(oppElo);
 
@@ -1222,7 +1351,7 @@ export default function App() {
             ratedJourney: {
               opponentElo: oppElo,
               undosAllowed: allowedUndos,
-              undosRemaining: Math.max(0, allowedUndos - usedUndos),
+              undosRemaining: Math.max(0, allowedUndos - usedUndos - usedHints),
               undosUsed: usedUndos,
               isFinalized: true,
             },
@@ -1242,6 +1371,7 @@ export default function App() {
             scoredPlies,
             undosUsed: usedUndos,
             undosAllowed: allowedUndos,
+            coachHintsUsed: usedHints,
             totalPlies: Math.max(0, finalStack.length - 1),
             sessionId: archivedSessionId,
           }
@@ -1264,6 +1394,7 @@ export default function App() {
       ratedMatchOpponentElo,
       playerColor,
       ratedUndosUsed,
+      ratedCoachHintsUsed,
       ratedUndosAllowed,
     ]
   );
@@ -1281,6 +1412,10 @@ export default function App() {
         setHighlightedHelperRank(null);
         setPlannedArrows([]);
         setPreviewPly(null);
+        setActiveRatedConceptHint(null);
+        if (stateBefore.turn === playerColor) {
+          setRatedUndoNudge(null);
+        }
         playMoveAudio(nextState, move);
 
         // Background single-ply move scoring for Rated Journey player moves
@@ -1300,6 +1435,11 @@ export default function App() {
           ).then((scored) => {
             if (!scored || plyAbort.signal.aborted) return;
             liveRatedScoresRef.current[plyIndex] = scored;
+            setRatedScoredPlies(
+              Object.values(liveRatedScoresRef.current).sort(
+                (a, b) => a.plyIndex - b.plyIndex
+              )
+            );
             if (
               alertsEnabled &&
               nextState.status === 'playing' &&
@@ -1309,6 +1449,8 @@ export default function App() {
                 plyIndex,
                 turnNumber: scored.turnNumber,
                 playedSan: scored.playedSan,
+                conceptNote: scored.conceptNote,
+                undoNudge: scored.undoNudge,
               });
             }
           });
@@ -1363,6 +1505,10 @@ export default function App() {
       const nextColor = overrideColor ?? playerColor;
       const nextMode = overrideMode ?? gameMode;
       setIsRatedJourneyGame(false);
+      setRatedCoachHintsUsed(0);
+      setRatedScoredPlies([]);
+      setActiveRatedConceptHint(null);
+      setRatedUndoNudge(null);
       setRatedBlunderAlert(null);
       setRatedMatchSummary(null);
       setIsScoringRatedMatch(false);
@@ -1404,6 +1550,63 @@ export default function App() {
     [playerColor, gameMode, engineProfile, boardRotation, clearPendingTimers]
   );
 
+  // Launch an unrated Warmup Match vs. the exact Rated Opponent Elo with full Tactical Coach unlocked
+  const handleStartCoachWarmup = useCallback(
+    (targetElo: number) => {
+      const oppProfile = createRatedOpponentProfileFromElo(targetElo);
+      const side = journeyProfile.nextColor;
+      clearPendingTimers();
+      ratedPlyAbortRef.current?.abort();
+      ratedFinalizeAbortRef.current?.abort();
+      liveRatedScoresRef.current = {};
+      ratedMatchFinalizedRef.current = false;
+
+      setIsRatedJourneyGame(false);
+      setRatedCoachHintsUsed(0);
+      setRatedScoredPlies([]);
+      setActiveRatedConceptHint(null);
+      setRatedUndoNudge(null);
+      setRatedBlunderAlert(null);
+      setRatedMatchSummary(null);
+      setIsScoringRatedMatch(false);
+      setRatedScoringProgress(null);
+
+      setGameMode('ai');
+      setPlayerColor(side);
+      persistEngineProfile(oppProfile);
+      setHelperMode(true);
+      updateUiPrefs({ isCoachPanelOpen: true }, true);
+
+      const nextRotation: BoardRotation = side === 'b' ? 180 : 0;
+      setBoardRotation(nextRotation);
+      setIsAIThinking(false);
+      setLastSearchStats(null);
+      setSelectedSquare(null);
+      setPendingPromotion(null);
+      setHighlightedHelperRank(null);
+      setPlannedArrows([]);
+      setPreviewPly(null);
+      setInspectingGameOverBoard(false);
+      setIsGameReviewOpen(false);
+      setGameReviewReport(null);
+      setRetryBlunderSession(null);
+      setReplayBranchOrigin(null);
+
+      const initialStack = [createInitialGameState()];
+      setStateStack(initialStack);
+      setShellState('playing');
+      document.body.dataset.state = 'playing';
+      showToast(`Warmup vs. AI ${targetElo} Elo · Full Tactical Coach active`);
+    },
+    [
+      journeyProfile.nextColor,
+      clearPendingTimers,
+      persistEngineProfile,
+      updateUiPrefs,
+      showToast,
+    ]
+  );
+
   // Launch a Rated Journey match directly from the current profile
   const startRatedJourneyMatch = useCallback(
     (profileOverride?: RatedJourneyProfile) => {
@@ -1428,6 +1631,10 @@ export default function App() {
       setRatedUndosAllowed(allowedUndos);
       setRatedUndosRemaining(allowedUndos);
       setRatedUndosUsed(0);
+      setRatedCoachHintsUsed(0);
+      setRatedScoredPlies([]);
+      setActiveRatedConceptHint(null);
+      setRatedUndoNudge(null);
       setRatedBlunderAlert(null);
       setRatedMatchSummary(null);
       setIsScoringRatedMatch(false);
@@ -1564,6 +1771,143 @@ export default function App() {
     stateStack,
   ]);
 
+  // Spend 1 shared lifeline for a non-spoiler Concept Hint during a Rated Journey turn
+  const handleRequestRatedConceptHint = useCallback(() => {
+    if (
+      !isRatedJourneyGame ||
+      gameState.status !== 'playing' ||
+      isAIThinking ||
+      gameState.turn !== playerColor
+    ) {
+      return;
+    }
+    if (ratedUndosRemaining <= 0) {
+      showToast('No Coach Lifelines remaining in this Rated Match');
+      return;
+    }
+    if (
+      activeRatedConceptHint &&
+      activeRatedConceptHint.forPly === gameState.moveHistory.length
+    ) {
+      return;
+    }
+    const hint = generateRatedConceptHint(gameState);
+    if (!hint) return;
+    setActiveRatedConceptHint(hint);
+    setRatedUndosRemaining((prev) => Math.max(0, prev - 1));
+    setRatedCoachHintsUsed((prev) => prev + 1);
+    showToast(`Concept Hint: ${hint.themeLabel}`);
+  }, [
+    isRatedJourneyGame,
+    gameState,
+    isAIThinking,
+    playerColor,
+    ratedUndosRemaining,
+    activeRatedConceptHint,
+    showToast,
+  ]);
+
+  const handleRevealRatedHintPiece = useCallback(() => {
+    setActiveRatedConceptHint((prev) =>
+      prev ? { ...prev, pieceRevealed: true } : null
+    );
+  }, []);
+
+  // Escape hatch: Honestly conclude the rated match (abort if <6 moves, resign if >=6) and immediately
+  // unlock full 3000+ Tactical Coach & Eval Bar from the current position or the move before a mistake.
+  const handleConvertRatedToSparring = useCallback(
+    (rewindToPly?: number) => {
+      if (!isRatedJourneyGame || gameState.status !== 'playing') return;
+      clearPendingTimers();
+      setIsAIThinking(false);
+
+      const finalStackSnapshot = stateStack;
+      const snapshotProfile = journeyProfile;
+      const oppElo = ratedMatchOpponentElo;
+      const side = playerColor;
+      const usedUndos = ratedUndosUsed;
+      const usedHints = ratedCoachHintsUsed;
+      const allowedUndos = ratedUndosAllowed;
+
+      // Record rated result honestly in the background if >= 6 player moves
+      if (!ratedMatchFinalizedRef.current) {
+        ratedMatchFinalizedRef.current = true;
+        const playerMovesCount = Object.keys(liveRatedScoresRef.current).length;
+        const estimatedMoves = Math.max(
+          playerMovesCount,
+          Math.floor((finalStackSnapshot.length - 1) / 2)
+        );
+        if (estimatedMoves >= 6) {
+          const controller = new AbortController();
+          ratedFinalizeAbortRef.current?.abort();
+          ratedFinalizeAbortRef.current = controller;
+          scoreRemainingRatedPliesAsync(
+            finalStackSnapshot,
+            side,
+            { ...liveRatedScoresRef.current },
+            { signal: controller.signal }
+          ).then((scoredPlies) => {
+            if (controller.signal.aborted || !scoredPlies) return;
+            const { updatedProfile } = applyRatedMatchResult(snapshotProfile, {
+              opponentElo: oppElo,
+              playerColor: side,
+              outcome: 'loss',
+              termination: 'resignation',
+              scoredPlies,
+              undosUsed: usedUndos,
+              undosAllowed: allowedUndos,
+              coachHintsUsed: usedHints,
+              totalPlies: Math.max(0, finalStackSnapshot.length - 1),
+            });
+            saveJourneyProfile(updatedProfile);
+            setJourneyProfile(updatedProfile);
+          });
+        }
+      }
+
+      const nextStack =
+        typeof rewindToPly === 'number' &&
+        rewindToPly >= 0 &&
+        rewindToPly < finalStackSnapshot.length
+          ? finalStackSnapshot.slice(0, rewindToPly + 1)
+          : finalStackSnapshot;
+
+      setIsRatedJourneyGame(false);
+      setRatedBlunderAlert(null);
+      setActiveRatedConceptHint(null);
+      setRatedUndoNudge(null);
+      setRatedScoredPlies([]);
+      liveRatedScoresRef.current = {};
+      setSelectedSquare(null);
+      setPendingPromotion(null);
+      setPlannedArrows([]);
+      setPreviewPly(null);
+      setStateStack(nextStack);
+      setHelperMode(true);
+      updateUiPrefs({ isCoachPanelOpen: true }, true);
+
+      showToast(
+        typeof rewindToPly === 'number'
+          ? `Switched to Full Coach Sparring from Move ${Math.floor(rewindToPly / 2) + 1}`
+          : 'Switched to Full Tactical Coach Sparring (Unrated)'
+      );
+    },
+    [
+      isRatedJourneyGame,
+      gameState.status,
+      clearPendingTimers,
+      stateStack,
+      journeyProfile,
+      ratedMatchOpponentElo,
+      playerColor,
+      ratedUndosUsed,
+      ratedCoachHintsUsed,
+      ratedUndosAllowed,
+      updateUiPrefs,
+      showToast,
+    ]
+  );
+
   const handleOpenPuzzles = useCallback(() => {
     clearPendingTimers();
     setIsAIThinking(false);
@@ -1572,9 +1916,33 @@ export default function App() {
     setHighlightedHelperRank(null);
     setPlannedArrows([]);
     setPreviewPly(null);
+    setPuzzleCoachFocus(null);
+    setPuzzleReturnShell('title');
     setShellState('puzzles');
     document.body.dataset.state = 'puzzles';
   }, [clearPendingTimers]);
+
+  const handleStartFocusedPuzzles = useCallback(
+    (focusLabel: string, themes: string[], targetElo: number) => {
+      clearPendingTimers();
+      setIsAIThinking(false);
+      setSelectedSquare(null);
+      setPendingPromotion(null);
+      setHighlightedHelperRank(null);
+      setPlannedArrows([]);
+      setPreviewPly(null);
+      setPuzzleCoachFocus({
+        label: focusLabel,
+        themes,
+        targetElo,
+        returnLabel: 'Journey Hub',
+      });
+      setPuzzleReturnShell('journey');
+      setShellState('puzzles');
+      document.body.dataset.state = 'puzzles';
+    },
+    [clearPendingTimers]
+  );
 
   const handleOpenMasterGamesModal = useCallback(() => {
     if (shellState === 'title' || shellState === 'playing') {
@@ -1825,6 +2193,10 @@ export default function App() {
       setRetryBlunderSession(null);
       setReplayBranchOrigin(null);
       setRatedBlunderAlert(null);
+      setRatedCoachHintsUsed(0);
+      setRatedScoredPlies([]);
+      setActiveRatedConceptHint(null);
+      setRatedUndoNudge(null);
       setRatedMatchSummary(null);
       setIsScoringRatedMatch(false);
       setRatedScoringProgress(null);
@@ -2095,26 +2467,39 @@ export default function App() {
     setPreviewPly(null);
     setInspectingGameOverBoard(false);
     setRatedBlunderAlert(null);
+    setActiveRatedConceptHint(null);
     soundFX.playUndo();
 
     const rewoundStack = rewindStateStack(stateStack, gameMode, playerColor);
     if (isRatedJourneyGame) {
       const maxValidPly = rewoundStack.length - 1;
+      // Preserve a Socratic nudge from the undone move if it had one
+      let capturedNudge: string | null = null;
       for (const key of Object.keys(liveRatedScoresRef.current)) {
         const plyNum = Number(key);
         if (plyNum >= maxValidPly) {
+          const removed = liveRatedScoresRef.current[plyNum];
+          if (removed?.undoNudge) {
+            capturedNudge = removed.undoNudge;
+          }
           delete liveRatedScoresRef.current[plyNum];
         }
       }
+      setRatedScoredPlies(
+        Object.values(liveRatedScoresRef.current).sort(
+          (a, b) => a.plyIndex - b.plyIndex
+        )
+      );
+      setRatedUndoNudge(capturedNudge);
       const nextRemaining = Math.max(0, ratedUndosRemaining - 1);
       setRatedUndosRemaining(nextRemaining);
       setRatedUndosUsed((prev) => prev + 1);
       showToast(
         nextRemaining > 0
           ? `Move undone · ${nextRemaining} ${
-              nextRemaining === 1 ? 'Undo' : 'Undos'
+              nextRemaining === 1 ? 'Lifeline' : 'Lifelines'
             } remaining`
-          : 'Move undone · Last Undo used for this match'
+          : 'Move undone · Last Lifeline used for this match'
       );
     }
 
@@ -2320,6 +2705,8 @@ export default function App() {
         isCalibrating={isCalibratingSavedGames}
         onSelectStartingTier={handleSelectStartingTier}
         onStartNextMatch={() => startRatedJourneyMatch()}
+        onStartCoachWarmup={handleStartCoachWarmup}
+        onStartFocusedPuzzles={handleStartFocusedPuzzles}
         onRunSavedGamesCalibration={handleRunSavedGamesCalibration}
         onResetJourney={handleResetJourney}
         onOpenMatchInReplay={(sessionId) => {
@@ -2345,13 +2732,17 @@ export default function App() {
           onExit={() => {
             clearPendingTimers();
             setIsAIThinking(false);
-            setShellState('title');
+            setPuzzleCoachFocus(null);
+            setShellState(puzzleReturnShell);
+            document.body.dataset.state = puzzleReturnShell;
           }}
           isMuted={isMuted}
           onToggleMute={handleToggleMute}
           uiPrefs={uiPrefs}
           onUpdateUiPrefs={updateUiPrefs}
           onOpenBoardCustomizer={() => setIsBoardCustomizerOpen(true)}
+          coachFocus={puzzleCoachFocus}
+          onClearCoachFocus={() => setPuzzleCoachFocus(null)}
         />
         <BoardCustomizerModal
           isOpen={isBoardCustomizerOpen}
@@ -2662,6 +3053,11 @@ export default function App() {
               hintPieceSquare={
                 retryBlunderSession?.hintRevealed
                   ? retryBlunderSession.turningPoint.bestMove.from
+                  : isRatedJourneyGame &&
+                    activeRatedConceptHint?.pieceRevealed &&
+                    activeRatedConceptHint.forPly ===
+                      gameState.moveHistory.length
+                  ? activeRatedConceptHint.pieceSquare
                   : null
               }
               hintDestSquare={
@@ -2710,20 +3106,26 @@ export default function App() {
               <div
                 data-testid="rated-blunder-alert"
                 role="status"
-                className="w-full max-w-xl px-3.5 py-2 rounded-lg bg-[#241E12] border border-[#C6923A]/70 flex items-center justify-between gap-3 text-xs"
+                className="w-full max-w-xl px-3.5 py-2.5 rounded-lg bg-[#241E12] border border-[#C6923A]/70 flex items-center justify-between gap-3 text-xs"
               >
-                <div className="min-w-0 text-[#F4EFE6]">
-                  <span className="font-mono font-bold text-[#FACC15]">
-                    Blunder Alert · Move {ratedBlunderAlert.turnNumber} (
-                    {ratedBlunderAlert.playedSan})
-                  </span>
-                  <span className="text-[#D6CFC2] ml-2">
-                    {ratedUndosRemaining > 0
-                      ? `Heavy mistake spotted — ${ratedUndosRemaining} ${
-                          ratedUndosRemaining === 1 ? 'Undo' : 'Undos'
-                        } left if you want to rethink.`
-                      : 'Heavy mistake spotted (0 Undos left).'}
-                  </span>
+                <div className="min-w-0 text-[#F4EFE6] space-y-0.5">
+                  <div>
+                    <span className="font-mono font-bold text-[#FACC15]">
+                      Blunder Alert · Move {ratedBlunderAlert.turnNumber} (
+                      {ratedBlunderAlert.playedSan})
+                    </span>
+                    <span className="text-[#A69F91] ml-2 font-mono text-[11px] tabular-nums">
+                      {ratedUndosRemaining > 0
+                        ? `${ratedUndosRemaining} ${
+                            ratedUndosRemaining === 1 ? 'Lifeline' : 'Lifelines'
+                          } left`
+                        : '0 Lifelines left'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-[#EADBC8] leading-snug">
+                    {ratedBlunderAlert.conceptNote ??
+                      'Heavy mistake spotted — review piece safety before continuing.'}
+                  </div>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
                   {ratedUndosRemaining > 0 && canUndo && (
@@ -2731,7 +3133,7 @@ export default function App() {
                       type="button"
                       data-testid="rated-blunder-undo-btn"
                       onClick={handleUndoMove}
-                      className="px-2.5 py-1 rounded bg-[#C6923A] hover:bg-[#D4A048] text-[#111815] font-bold text-[11px] cursor-pointer whitespace-nowrap"
+                      className="px-2.5 py-1.5 rounded bg-[#C6923A] hover:bg-[#D4A048] text-[#111815] font-bold text-[11px] cursor-pointer whitespace-nowrap"
                     >
                       Use Undo
                     </button>
@@ -2740,7 +3142,7 @@ export default function App() {
                     type="button"
                     aria-label="Dismiss blunder alert"
                     onClick={() => setRatedBlunderAlert(null)}
-                    className="px-2 py-1 rounded bg-[#1A241E] hover:bg-[#25332B] text-[#A69F91] text-[11px] cursor-pointer"
+                    className="px-2 py-1.5 rounded bg-[#1A241E] hover:bg-[#25332B] text-[#A69F91] text-[11px] cursor-pointer"
                   >
                     Dismiss
                   </button>
@@ -2821,34 +3223,58 @@ export default function App() {
           </div>
         )}
 
-        {/* Right Column: Scalable & Reflowable Tactical Coach Panel (locked hidden during Rated Journey) */}
-        {effectiveCoachPanelOpen && (
-          <TacticalCoachPanel
-            gameState={gameState}
-            helperMode={helperMode}
-            showBoardSuggestions={showBoardSuggestions}
-            helperAnalysis={helperAnalysis}
-            openingAnalysis={openingAnalysis}
-            openingPrinciplesReport={openingPrinciplesReport}
-            highlightedHelperRank={highlightedHelperRank}
-            playerColor={playerColor}
-            panelWidthPx={isDesktopSplit ? effectiveCoachWidth : undefined}
-            isDesktopSplit={isDesktopSplit}
-            onHidePanel={() => updateUiPrefs({ isCoachPanelOpen: false })}
-            onToggleHelperMode={handleToggleHelperMode}
-            onToggleBoardSuggestions={handleToggleBoardSuggestions}
-            onHoverHelperRank={setHighlightedHelperRank}
-            onPlayRecommendedMove={(rec: RecommendedMove) => {
-              if (!isBoardLocked) {
-                commitMove(rec.move);
-              }
-            }}
-            coachPlaystyle={coachPlaystyle}
-            onSelectCoachPlaystylePreset={handleSelectCoachPlaystylePreset}
-            onChangeCoachPlaystyleKnob={handleChangeCoachPlaystyleKnob}
-            onResetCoachPlaystyle={handleResetCoachPlaystyle}
-          />
-        )}
+        {/* Right Column: Tactical Coach (Casual/Sparring) OR Non-Spoiler Rated Coach (Rated Journey) */}
+        {effectiveCoachPanelOpen &&
+          (isRatedJourneyGame ? (
+            <RatedCoachPanel
+              gameState={gameState}
+              playerRating={journeyProfile.rating}
+              opponentElo={ratedMatchOpponentElo}
+              lifelinesRemaining={ratedUndosRemaining}
+              lifelinesAllowed={ratedUndosAllowed}
+              undosUsed={ratedUndosUsed}
+              hintsUsed={ratedCoachHintsUsed}
+              isPlayerTurn={isHumanTurn}
+              isAIThinking={isAIThinking}
+              scoredPlies={ratedScoredPlies}
+              activeConceptHint={activeRatedConceptHint}
+              undoNudgeText={ratedUndoNudge}
+              openingPrinciplesReport={openingPrinciplesReport}
+              panelWidthPx={isDesktopSplit ? effectiveCoachWidth : undefined}
+              isDesktopSplit={isDesktopSplit}
+              onHidePanel={() => updateUiPrefs({ isCoachPanelOpen: false })}
+              onRequestConceptHint={handleRequestRatedConceptHint}
+              onRevealHintPiece={handleRevealRatedHintPiece}
+              onDismissUndoNudge={() => setRatedUndoNudge(null)}
+              onConvertToSparring={handleConvertRatedToSparring}
+            />
+          ) : (
+            <TacticalCoachPanel
+              gameState={gameState}
+              helperMode={helperMode}
+              showBoardSuggestions={showBoardSuggestions}
+              helperAnalysis={helperAnalysis}
+              openingAnalysis={openingAnalysis}
+              openingPrinciplesReport={openingPrinciplesReport}
+              highlightedHelperRank={highlightedHelperRank}
+              playerColor={playerColor}
+              panelWidthPx={isDesktopSplit ? effectiveCoachWidth : undefined}
+              isDesktopSplit={isDesktopSplit}
+              onHidePanel={() => updateUiPrefs({ isCoachPanelOpen: false })}
+              onToggleHelperMode={handleToggleHelperMode}
+              onToggleBoardSuggestions={handleToggleBoardSuggestions}
+              onHoverHelperRank={setHighlightedHelperRank}
+              onPlayRecommendedMove={(rec: RecommendedMove) => {
+                if (!isBoardLocked) {
+                  commitMove(rec.move);
+                }
+              }}
+              coachPlaystyle={coachPlaystyle}
+              onSelectCoachPlaystylePreset={handleSelectCoachPlaystylePreset}
+              onChangeCoachPlaystyleKnob={handleChangeCoachPlaystyleKnob}
+              onResetCoachPlaystyle={handleResetCoachPlaystyle}
+            />
+          ))}
       </main>
 
       {/* Board & Workspace Layout Customizer Modal */}
@@ -2922,9 +3348,12 @@ export default function App() {
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <span className="text-base text-[#C6923A]">↺</span>
-              <span className="text-xs font-mono font-bold uppercase text-[#F4EFE6]">
-                Turning Point Practice · Move{' '}
-                {retryBlunderSession.turningPoint.turnNumber} (
+              <span className="text-xs font-mono font-bold text-[#F4EFE6]">
+                {retryBlunderSession.queue &&
+                retryBlunderSession.queue.length > 1
+                  ? `Mistake Drill ${(retryBlunderSession.queueIndex ?? 0) + 1} of ${retryBlunderSession.queue.length} · `
+                  : 'Turning Point Practice · '}
+                Move {retryBlunderSession.turningPoint.turnNumber} (
                 {retryBlunderSession.turningPoint.color === 'w'
                   ? 'White'
                   : 'Black'}
@@ -2932,8 +3361,8 @@ export default function App() {
               </span>
             </div>
             {retryBlunderSession.solved && (
-              <span className="px-2 py-0.5 rounded-full bg-emerald-500 text-stone-950 text-[10px] font-bold font-mono uppercase">
-                ★ Solved!
+              <span className="text-xs font-bold font-mono text-[#4ADE80]">
+                Solved
               </span>
             )}
           </div>
@@ -2942,7 +3371,7 @@ export default function App() {
             {retryBlunderSession.solved ? (
               <span>
                 <strong className="text-emerald-400">Excellent find!</strong>{' '}
-                {retryBlunderSession.turningPoint.bestSan} was the winning
+                {retryBlunderSession.turningPoint.bestSan} was the stronger
                 continuation. {retryBlunderSession.turningPoint.description}
               </span>
             ) : (
@@ -2951,8 +3380,10 @@ export default function App() {
                 <span className="font-mono font-bold text-rose-400">
                   {retryBlunderSession.turningPoint.playedSan}
                 </span>{' '}
-                was played ({retryBlunderSession.turningPoint.classification}).
-                Can you find the engine's best move?
+                was played ({retryBlunderSession.turningPoint.classification}).{' '}
+                {retryBlunderSession.fromRatedDebrief
+                  ? retryBlunderSession.turningPoint.description
+                  : "Can you find the engine's best move?"}
               </span>
             )}
           </p>
@@ -2974,7 +3405,7 @@ export default function App() {
                     }}
                     className="px-2.5 py-1 rounded bg-[#212E27] hover:bg-[#2B3B32] border border-[#34463C] text-[11px] font-semibold text-[#EADBC8] transition-colors cursor-pointer"
                   >
-                    💡 Hint
+                    Hint Piece
                   </button>
                   <button
                     type="button"
@@ -2996,23 +3427,53 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setRetryBlunderSession(null);
-                  setIsGameReviewOpen(true);
-                }}
-                className="px-3 py-1 rounded bg-[#212E27] hover:bg-[#2B3B32] border border-[#34463C] text-[11px] font-semibold text-[#F4EFE6] transition-colors cursor-pointer"
-              >
-                Review Report
-              </button>
-              <button
-                type="button"
-                onClick={() => setRetryBlunderSession(null)}
-                className="px-3 py-1 rounded bg-[#C6923A] hover:bg-[#D4A048] text-[11px] font-bold text-[#111815] transition-colors cursor-pointer"
-              >
-                Exit Practice
-              </button>
+              {retryBlunderSession.queue &&
+                retryBlunderSession.queueIndex !== undefined &&
+                retryBlunderSession.queueIndex + 1 <
+                  retryBlunderSession.queue.length && (
+                  <button
+                    type="button"
+                    data-testid="retry-next-drill-btn"
+                    onClick={handleAdvanceMistakeDrill}
+                    className="px-3 py-1 rounded bg-[#1C3829] hover:bg-[#254A36] border border-[#4ADE80]/60 text-[11px] font-bold text-[#F4EFE6] transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    Next Mistake →
+                  </button>
+                )}
+              {retryBlunderSession.fromRatedDebrief ? (
+                <button
+                  type="button"
+                  data-testid="retry-back-summary-btn"
+                  onClick={() => {
+                    setRetryBlunderSession(null);
+                    setShellState('gameover');
+                    document.body.dataset.state = 'gameover';
+                  }}
+                  className="px-3 py-1 rounded bg-[#C6923A] hover:bg-[#D4A048] text-[11px] font-bold text-[#111815] transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  Back to Summary
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRetryBlunderSession(null);
+                      setIsGameReviewOpen(true);
+                    }}
+                    className="px-3 py-1 rounded bg-[#212E27] hover:bg-[#2B3B32] border border-[#34463C] text-[11px] font-semibold text-[#F4EFE6] transition-colors cursor-pointer"
+                  >
+                    Review Report
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRetryBlunderSession(null)}
+                    className="px-3 py-1 rounded bg-[#C6923A] hover:bg-[#D4A048] text-[11px] font-bold text-[#111815] transition-colors cursor-pointer"
+                  >
+                    Exit Practice
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </aside>
@@ -3043,6 +3504,7 @@ export default function App() {
           onOpenInReplay={handleOpenCurrentMatchInReplay}
           onNextRatedMatch={() => startRatedJourneyMatch()}
           onOpenJourneyHub={handleOpenJourney}
+          onPracticeMistakes={handlePracticeRatedMistakes}
         />
       )}
 
