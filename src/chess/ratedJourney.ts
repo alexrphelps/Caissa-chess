@@ -14,6 +14,7 @@ import { analyzeOpeningAndStrategy } from './openingBook';
 import {
   diagnoseRatedPlayerPly,
   GamePhase,
+  getRatedDangerRadarMode,
   LeakCategoryId,
   MatchPhaseMetrics,
   RatedDebriefMoment,
@@ -120,9 +121,9 @@ export interface UndoLadderStep {
 }
 
 export const UNDO_LADDER_STEPS: readonly UndoLadderStep[] = [
-  { undos: 3, rangeLabel: '400–899 Elo', minElo: 400, maxElo: 899, note: 'Beginner safety net' },
-  { undos: 2, rangeLabel: '900–1249 Elo', minElo: 900, maxElo: 1249, note: 'Developing discipline' },
-  { undos: 1, rangeLabel: '1250–1599 Elo', minElo: 1250, maxElo: 1599, note: 'Single lifeline' },
+  { undos: 3, rangeLabel: '400–899 Elo', minElo: 400, maxElo: 899, note: 'Direct hanging-piece highlights + alerts' },
+  { undos: 2, rangeLabel: '900–1249 Elo', minElo: 900, maxElo: 1249, note: 'Non-spoiler Danger Sense radar' },
+  { undos: 1, rangeLabel: '1250–1599 Elo', minElo: 1250, maxElo: 1599, note: 'Danger Sense <1300 · single lifeline' },
   { undos: 0, rangeLabel: '1600+ Elo', minElo: 1600, maxElo: 3000, note: 'Strict touch-move' },
 ];
 
@@ -210,6 +211,8 @@ export interface RatedMatchResultSummary {
   undosAfter: number;
   undoBudgetChanged: boolean;
   blunderAlertsGraduated: boolean;
+  dangerRadarGraduatedToSense: boolean;
+  dangerRadarGraduatedOff: boolean;
   nextOpponentElo: number;
   nextColor: Color;
   sessionId?: string;
@@ -987,6 +990,8 @@ export function applyRatedMatchResult(
       undosAfter: undosBefore,
       undoBudgetChanged: false,
       blunderAlertsGraduated: false,
+      dangerRadarGraduatedToSense: false,
+      dangerRadarGraduatedOff: false,
       nextOpponentElo: profile.nextOpponentElo,
       nextColor: profile.nextColor,
       sessionId,
@@ -1180,6 +1185,12 @@ export function applyRatedMatchResult(
     undosAfter,
     undoBudgetChanged: undosAfter !== undosBefore,
     blunderAlertsGraduated: blunderAlertsBefore && !blunderAlertsAfter,
+    dangerRadarGraduatedToSense:
+      getRatedDangerRadarMode(profile.rating) === 'direct_highlight' &&
+      getRatedDangerRadarMode(newRating) === 'danger_sense',
+    dangerRadarGraduatedOff:
+      getRatedDangerRadarMode(profile.rating) !== 'off' &&
+      getRatedDangerRadarMode(newRating) === 'off',
     nextOpponentElo,
     nextColor,
     sessionId,

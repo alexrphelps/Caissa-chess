@@ -467,7 +467,9 @@ export const StatusModal: React.FC<StatusModalProps> = ({
 
                 {(ratedMatchSummary.promotedTier ||
                   ratedMatchSummary.undoBudgetChanged ||
-                  ratedMatchSummary.blunderAlertsGraduated) && (
+                  ratedMatchSummary.blunderAlertsGraduated ||
+                  ratedMatchSummary.dangerRadarGraduatedToSense ||
+                  ratedMatchSummary.dangerRadarGraduatedOff) && (
                   <div className="pt-2 border-t border-[#223029] space-y-1 text-xs">
                     {ratedMatchSummary.promotedTier && (
                       <div className="font-semibold text-[#4ADE80]">
@@ -480,9 +482,19 @@ export const StatusModal: React.FC<StatusModalProps> = ({
                         → {ratedMatchSummary.undosAfter} per game
                       </div>
                     )}
+                    {ratedMatchSummary.dangerRadarGraduatedToSense && (
+                      <div className="text-[#EADBC8] text-[11px]">
+                        Crossed 900 Elo — Hanging-Piece highlights graduated to non-spoiler Danger Sense!
+                      </div>
+                    )}
                     {ratedMatchSummary.blunderAlertsGraduated && (
                       <div className="text-[#EADBC8] text-[11px]">
                         Graduated past 1000 Elo — Blunder Alerts are now off.
+                      </div>
+                    )}
+                    {ratedMatchSummary.dangerRadarGraduatedOff && (
+                      <div className="text-[#4ADE80] text-[11px]">
+                        Crossed 1300 Elo — Danger Sense graduated off. Full independent board scanning unlocked!
                       </div>
                     )}
                   </div>

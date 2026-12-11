@@ -68,7 +68,9 @@ import {
   TurningPoint,
 } from './chess/gameReview';
 import {
+  evaluateRatedDangerRadar,
   generateRatedConceptHint,
+  getRatedDangerRadarMode,
   RatedConceptHint,
   RatedDebriefMoment,
 } from './chess/ratedCoach';
@@ -230,6 +232,26 @@ export default function App() {
   const [activeRatedConceptHint, setActiveRatedConceptHint] =
     useState<RatedConceptHint | null>(null);
   const [ratedUndoNudge, setRatedUndoNudge] = useState<string | null>(null);
+  const [ratedDangerRadarEnabled, setRatedDangerRadarEnabled] =
+    useState<boolean>(() => {
+      try {
+        const stored = localStorage.getItem('caissa_rated_danger_radar_enabled');
+        return stored === null ? true : stored !== 'false';
+      } catch {
+        return true;
+      }
+    });
+  const handleToggleRatedDangerRadar = useCallback(() => {
+    setRatedDangerRadarEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('caissa_rated_danger_radar_enabled', String(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  }, []);
   const [puzzleCoachFocus, setPuzzleCoachFocus] =
     useState<PuzzleCoachFocus | null>(null);
   const [puzzleReturnShell, setPuzzleReturnShell] = useState<
@@ -1274,6 +1296,29 @@ export default function App() {
   const openingPrinciplesReport: OpeningPrinciplesReport = useMemo(() => {
     return analyzeOpeningPrinciples(gameState, playerColor);
   }, [gameState, playerColor]);
+
+  const ratedDangerRadarTierMode = useMemo(
+    () => getRatedDangerRadarMode(journeyProfile.rating),
+    [journeyProfile.rating]
+  );
+
+  const ratedDangerRadar = useMemo(() => {
+    if (!isRatedJourneyGame) {
+      return evaluateRatedDangerRadar(gameState, playerColor, 2000, false);
+    }
+    return evaluateRatedDangerRadar(
+      gameState,
+      playerColor,
+      journeyProfile.rating,
+      ratedDangerRadarEnabled
+    );
+  }, [
+    isRatedJourneyGame,
+    gameState,
+    playerColor,
+    journeyProfile.rating,
+    ratedDangerRadarEnabled,
+  ]);
 
   const playMoveAudio = useCallback((nextState: GameState, move: Move) => {
     if (nextState.status !== 'playing') {
@@ -3073,6 +3118,14 @@ export default function App() {
                     }
                   : null
               }
+              ratedThreatenedPieces={
+                isRatedJourneyGame &&
+                !isPreviewingHistory &&
+                !retryBlunderSession &&
+                ratedDangerRadar.boardHighlights.size > 0
+                  ? ratedDangerRadar.boardHighlights
+                  : null
+              }
               onSquareClick={handleSquareClick}
               onMovePiece={(from, to) => {
                 if (!isBoardLocked) {
@@ -3240,12 +3293,16 @@ export default function App() {
               activeConceptHint={activeRatedConceptHint}
               undoNudgeText={ratedUndoNudge}
               openingPrinciplesReport={openingPrinciplesReport}
+              dangerRadar={ratedDangerRadar}
+              dangerRadarTierMode={ratedDangerRadarTierMode}
+              dangerRadarEnabled={ratedDangerRadarEnabled}
               panelWidthPx={isDesktopSplit ? effectiveCoachWidth : undefined}
               isDesktopSplit={isDesktopSplit}
               onHidePanel={() => updateUiPrefs({ isCoachPanelOpen: false })}
               onRequestConceptHint={handleRequestRatedConceptHint}
               onRevealHintPiece={handleRevealRatedHintPiece}
               onDismissUndoNudge={() => setRatedUndoNudge(null)}
+              onToggleDangerRadar={handleToggleRatedDangerRadar}
               onConvertToSparring={handleConvertRatedToSparring}
             />
           ) : (

@@ -65,6 +65,7 @@ interface ChessBoardProps {
   hintPieceSquare?: Square | null;
   hintDestSquare?: Square | null;
   hintArrow?: { from: Square; to: Square } | null;
+  ratedThreatenedPieces?: Map<Square, ThreatenedPieceInfo> | null;
   hideHelperBox?: boolean;
   boardSizePx?: number;
   maxFitSizePx?: number;
@@ -153,6 +154,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   hintPieceSquare = null,
   hintDestSquare = null,
   hintArrow = null,
+  ratedThreatenedPieces = null,
   hideHelperBox = false,
   boardSizePx,
   maxFitSizePx,
@@ -718,7 +720,10 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                   const isEnemyAttacked =
                     visibleBoardAnalysis?.attackedSquares.has(square) ?? false;
                   const threatInfo: ThreatenedPieceInfo | undefined =
-                    visibleBoardAnalysis?.threatenedPieces.get(square);
+                    visibleBoardAnalysis?.threatenedPieces.get(square) ??
+                    (isPreviewingHistory
+                      ? undefined
+                      : ratedThreatenedPieces?.get(square));
                   const recMoveOnTarget = recommendedByTo.get(square);
 
                   // Determine square background color from active theme
@@ -777,6 +782,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                       type="button"
                       data-square={square}
                       aria-label={ariaLabel}
+                      title={threatInfo ? threatInfo.label : undefined}
                       onContextMenu={(e) => e.preventDefault()}
                       onMouseEnter={() => setHoveredSquare(square)}
                       onMouseLeave={() => {

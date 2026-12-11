@@ -10,8 +10,10 @@ import {
   classifyGamePhase,
   computeJourneyCoachDiagnostic,
   diagnoseRatedPlayerPly,
+  evaluateRatedDangerRadar,
   generateRatedConceptHint,
   getRatedCoachTier,
+  getRatedDangerRadarMode,
   LEAK_CATEGORY_META,
 } from './ratedCoach';
 import {
@@ -291,4 +293,119 @@ test('computeJourneyCoachDiagnostic aggregates multi-game phases and primary rec
     diag.primaryLeak?.puzzleThemes,
     LEAK_CATEGORY_META.hanging_piece.puzzleThemes
   );
+});
+
+test('getRatedDangerRadarMode follows 2-stage <900 / 900-1299 / 1300+ fade', () => {
+  assert.equal(getRatedDangerRadarMode(600), 'direct_highlight');
+  assert.equal(getRatedDangerRadarMode(899), 'direct_highlight');
+  assert.equal(getRatedDangerRadarMode(900), 'danger_sense');
+  assert.equal(getRatedDangerRadarMode(1193), 'danger_sense');
+  assert.equal(getRatedDangerRadarMode(1299), 'danger_sense');
+  assert.equal(getRatedDangerRadarMode(1300), 'off');
+  assert.equal(getRatedDangerRadarMode(1650), 'off');
+});
+
+test('evaluateRatedDangerRadar highlights hanging pieces <900, hides squares in Danger Sense (900-1299), and shuts off at 1300+ or when toggled off', () => {
+  // White Knight on e5 is undefended and attacked by Black Rook on e8; White Bishop on c4 is defended by d3 pawn against Black Bishop on a6 (equal trade -> must be ignored)
+  const pos = requireFen(
+    '4r1k1/ppp2ppp/b7/4N3/2B5/3P4/PPP2PPP/R5K1 w - - 0 15'
+  );
+
+  // 1. Below 900 Elo: direct board highlight + item details, equal trade c4 ignored
+  const direct = evaluateRatedDangerRadar(pos, 'w', 780, true);
+  assert.equal(direct.mode, 'direct_highlight');
+  assert.equal(direct.hangingCount, 1);
+  assert.equal(direct.totalDangerCount, 1);
+  assert.equal(direct.boardHighlights.size, 1);
+  assert.ok(direct.boardHighlights.has('e5'), 'Expected e5 hanging Knight highlighted');
+  assert.equal(direct.boardHighlights.has('c4'), false, 'Equal trade on c4 must not trigger radar');
+  assert.equal(direct.items.length, 1);
+  assert.match(direct.items[0].label, /Knight/i);
+
+  // 2. 900–1299 Elo (e.g. 1193): Danger Sense warns count ONLY — zero board highlights, zero leaked squares/pieces
+  const sense = evaluateRatedDangerRadar(pos, 'w', 1193, true);
+  assert.equal(sense.mode, 'danger_sense');
+  assert.equal(sense.totalDangerCount, 1);
+  assert.equal(sense.boardHighlights.size, 0, 'Danger Sense must NEVER populate board highlights');
+  assert.equal(sense.items.length, 0, 'Danger Sense must NEVER leak square/piece items');
+  assert.equal(sense.headline.includes('e5'), false);
+  assert.equal(sense.prompt.includes('e5'), false);
+  assert.equal(/knight/i.test(sense.prompt), false);
+
+  // 3. 1300+ Elo: graduated off
+  const graduated = evaluateRatedDangerRadar(pos, 'w', 1310, true);
+  assert.equal(graduated.mode, 'off');
+  assert.equal(graduated.totalDangerCount, 0);
+  assert.equal(graduated.boardHighlights.size, 0);
+
+  // 4. User toggle Off below 1300: cleanly disabled
+  const toggledOff = evaluateRatedDangerRadar(pos, 'w', 820, false);
+  assert.equal(toggledOff.mode, 'off');
+  assert.equal(toggledOff.totalDangerCount, 0);
+  assert.equal(toggledOff.boardHighlights.size, 0);
+
+  // 5. Opponent's turn: radar stays silent
+  const blackTurnPos = requireFen(
+    '4r1k1/ppp2ppp/b7/4N3/2B5/3P4/PPP2PPP/R5K1 b - - 0 15'
+  );
+  const wrongTurn = evaluateRatedDangerRadar(blackTurnPos, 'w', 780, true);
+  assert.equal(wrongTurn.totalDangerCount, 0);
+  assert.equal(wrongTurn.boardHighlights.size, 0);
+});
+
+test('applyRatedMatchResult sets dangerRadarGraduatedToSense at 900 and dangerRadarGraduatedOff at 1300', () => {
+  const cleanPlies: ScoredPlayerPly[] = Array.from({ length: 8 }, (_, idx) => ({
+    plyIndex: idx * 2,
+    turnNumber: idx + 1,
+    color: 'w' as const,
+    playedSan: 'e4',
+    bestSan: 'e4',
+    centipawnLoss: 5,
+    deltaWinProb: 0.005,
+    classification: 'best' as const,
+    isBookOrForced: false,
+    isDecidedPosition: false,
+    evalBeforeWhite: 20,
+    phase: 'opening' as const,
+    leakCategory: null,
+  }));
+
+  const profileNear900 = {
+    ...createInitialJourneyProfile('beginner'),
+    rating: 888,
+    rd: 150,
+    gamesPlayed: 4,
+  };
+  const cross900 = applyRatedMatchResult(profileNear900, {
+    opponentElo: 910,
+    playerColor: 'w',
+    outcome: 'win',
+    termination: 'checkmate',
+    scoredPlies: cleanPlies,
+    undosUsed: 0,
+    undosAllowed: 3,
+    totalPlies: 20,
+  });
+  assert.ok(cross900.summary.ratingAfter >= 900);
+  assert.equal(cross900.summary.dangerRadarGraduatedToSense, true);
+  assert.equal(cross900.summary.dangerRadarGraduatedOff, false);
+
+  const profileNear1300 = {
+    ...createInitialJourneyProfile('medium'),
+    rating: 1288,
+    rd: 150,
+    gamesPlayed: 4,
+  };
+  const cross1300 = applyRatedMatchResult(profileNear1300, {
+    opponentElo: 1320,
+    playerColor: 'w',
+    outcome: 'win',
+    termination: 'checkmate',
+    scoredPlies: cleanPlies,
+    undosUsed: 0,
+    undosAllowed: 1,
+    totalPlies: 20,
+  });
+  assert.ok(cross1300.summary.ratingAfter >= 1300);
+  assert.equal(cross1300.summary.dangerRadarGraduatedOff, true);
 });

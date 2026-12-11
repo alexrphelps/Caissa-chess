@@ -15,7 +15,11 @@ import {
 } from './engine';
 import { MoveClassification } from './gameReview';
 import { analyzeOpeningPrinciples } from './openingAssistant';
-import { analyzeTactics } from './tacticsHelper';
+import {
+  analyzeTactics,
+  detectThreatenedPieces,
+  ThreatenedPieceInfo,
+} from './tacticsHelper';
 import { Color, GameState, Move, PieceType, PromotionPieceType, Square } from './types';
 
 export type GamePhase = 'opening' | 'middlegame' | 'endgame';
@@ -95,6 +99,23 @@ export const LEAK_CATEGORY_META: Record<LeakCategoryId, LeakCategoryMeta> = {
   },
 };
 
+export type DangerRadarMode = 'direct_highlight' | 'danger_sense' | 'off';
+
+export const DANGER_RADAR_DIRECT_MAX_ELO = 900;
+export const DANGER_RADAR_SENSE_MAX_ELO = 1300;
+
+/**
+ * 2-stage Piece Danger Radar progression:
+ * - Below 900 Elo: direct board highlight + tooltip on hanging/losing-exchange friendly pieces.
+ * - 900–1299 Elo: non-spoiler "Danger Sense" alert (warns a piece is at risk without revealing which square).
+ * - 1300+ Elo: graduated off during live play.
+ */
+export function getRatedDangerRadarMode(rating: number): DangerRadarMode {
+  if (rating < DANGER_RADAR_DIRECT_MAX_ELO) return 'direct_highlight';
+  if (rating < DANGER_RADAR_SENSE_MAX_ELO) return 'danger_sense';
+  return 'off';
+}
+
 export interface RatedCoachTierInfo {
   id: 'guided' | 'developing' | 'focused' | 'tournament';
   name: string;
@@ -102,6 +123,7 @@ export interface RatedCoachTierInfo {
   showOpeningChecklist: boolean;
   showLiveMoveNotes: boolean;
   showBlunderAlert: boolean;
+  dangerRadarMode: DangerRadarMode;
   summary: string;
 }
 
@@ -110,6 +132,7 @@ export interface RatedCoachTierInfo {
  * Coaching stays strictly non-spoiler at every tier (no best-move arrows or eval bar).
  */
 export function getRatedCoachTier(rating: number): RatedCoachTierInfo {
+  const dangerRadarMode = getRatedDangerRadarMode(rating);
   if (rating < 900) {
     return {
       id: 'guided',
@@ -118,7 +141,8 @@ export function getRatedCoachTier(rating: number): RatedCoachTierInfo {
       showOpeningChecklist: true,
       showLiveMoveNotes: true,
       showBlunderAlert: true,
-      summary: 'Opening checklist, non-spoiler move notes, blunder alerts, and shared Undo/Hint lifelines.',
+      dangerRadarMode,
+      summary: 'Direct hanging-piece highlights, opening checklist, non-spoiler move notes, blunder alerts, and 3 shared lifelines.',
     };
   }
   if (rating < 1250) {
@@ -129,7 +153,8 @@ export function getRatedCoachTier(rating: number): RatedCoachTierInfo {
       showOpeningChecklist: true,
       showLiveMoveNotes: true,
       showBlunderAlert: rating < 1000,
-      summary: 'Opening checklist, non-spoiler move notes, and shared Undo/Hint lifelines.',
+      dangerRadarMode,
+      summary: 'Non-spoiler Danger Sense scan alerts, opening checklist, move notes, and 2 shared lifelines.',
     };
   }
   if (rating < 1600) {
@@ -140,7 +165,11 @@ export function getRatedCoachTier(rating: number): RatedCoachTierInfo {
       showOpeningChecklist: false,
       showLiveMoveNotes: true,
       showBlunderAlert: false,
-      summary: 'Quiet retrospective mistake notes with 1 shared lifeline. Opening checklist graduated.',
+      dangerRadarMode,
+      summary:
+        rating < DANGER_RADAR_SENSE_MAX_ELO
+          ? 'Non-spoiler Danger Sense (<1300 Elo), quiet mistake notes, and 1 shared lifeline.'
+          : 'Quiet retrospective mistake notes with 1 shared lifeline. Danger Radar graduated.',
     };
   }
   return {
@@ -150,7 +179,134 @@ export function getRatedCoachTier(rating: number): RatedCoachTierInfo {
     showOpeningChecklist: false,
     showLiveMoveNotes: false,
     showBlunderAlert: false,
+    dangerRadarMode,
     summary: 'Silent recording during play. Full Coach Debrief & Mistake Drills unlock post-match.',
+  };
+}
+
+export interface RatedDangerRadarReport {
+  mode: DangerRadarMode;
+  hangingCount: number;
+  losingExchangeCount: number;
+  totalDangerCount: number;
+  /** Strictly populated ONLY when mode === 'direct_highlight'; always empty in 'danger_sense' or 'off'. */
+  boardHighlights: Map<Square, ThreatenedPieceInfo>;
+  /** Detailed hanging items; strictly populated ONLY when mode === 'direct_highlight'. */
+  items: ThreatenedPieceInfo[];
+  headline: string;
+  prompt: string;
+}
+
+/**
+ * Evaluates whether any of the player's own pieces (excluding the King, which has its own check indicator)
+ * are currently hanging (undefended) or facing a clearly losing exchange. Equal trades ('moderate') are ignored.
+ *
+ * Non-spoiler guarantee:
+ * - Never inspects or highlights opponent hanging pieces.
+ * - In 'danger_sense' mode (900–1299 Elo), returns counts and a scan prompt ONLY — boardHighlights and items are strictly empty.
+ */
+export function evaluateRatedDangerRadar(
+  state: GameState,
+  playerColor: Color,
+  rating: number,
+  enabledByUser = true
+): RatedDangerRadarReport {
+  const mode: DangerRadarMode = enabledByUser
+    ? getRatedDangerRadarMode(rating)
+    : 'off';
+
+  const emptyReport: RatedDangerRadarReport = {
+    mode,
+    hangingCount: 0,
+    losingExchangeCount: 0,
+    totalDangerCount: 0,
+    boardHighlights: new Map(),
+    items: [],
+    headline:
+      mode === 'direct_highlight'
+        ? 'Piece Safety Clear'
+        : mode === 'danger_sense'
+        ? 'Danger Sense Clear'
+        : 'Danger Radar Off',
+    prompt:
+      mode === 'off'
+        ? ''
+        : 'None of your pieces are currently undefended or facing a losing capture.',
+  };
+
+  if (mode === 'off' || state.status !== 'playing' || state.turn !== playerColor) {
+    return emptyReport;
+  }
+
+  const allThreatened = detectThreatenedPieces(state.board, playerColor);
+  const dangerous: ThreatenedPieceInfo[] = [];
+  for (const info of allThreatened.values()) {
+    if (info.piece.type === 'k') continue;
+    if (info.level === 'critical' || info.level === 'high') {
+      dangerous.push(info);
+    }
+  }
+
+  if (dangerous.length === 0) {
+    return emptyReport;
+  }
+
+  // Sort critical (undefended) first, then highest piece value first
+  dangerous.sort((a, b) => {
+    if (a.level !== b.level) return a.level === 'critical' ? -1 : 1;
+    return PIECE_VALUES[b.piece.type] - PIECE_VALUES[a.piece.type];
+  });
+
+  const hangingCount = dangerous.filter((d) => d.level === 'critical').length;
+  const losingExchangeCount = dangerous.filter((d) => d.level === 'high').length;
+  const totalDangerCount = dangerous.length;
+
+  if (mode === 'direct_highlight') {
+    const boardHighlights = new Map<Square, ThreatenedPieceInfo>();
+    for (const item of dangerous) {
+      boardHighlights.set(item.square, item);
+    }
+    const headline =
+      hangingCount > 0
+        ? hangingCount === 1 && totalDangerCount === 1
+          ? '1 Piece Hanging'
+          : `${totalDangerCount} Pieces in Danger`
+        : totalDangerCount === 1
+        ? '1 Losing Exchange Threat'
+        : `${totalDangerCount} Pieces Under Threat`;
+    const prompt =
+      'Check the highlighted square on the board — decide whether to retreat, defend, block, or counter-attack.';
+    return {
+      mode,
+      hangingCount,
+      losingExchangeCount,
+      totalDangerCount,
+      boardHighlights,
+      items: dangerous,
+      headline,
+      prompt,
+    };
+  }
+
+  // mode === 'danger_sense' (900–1299 Elo): never reveal squares or piece types
+  const headline =
+    totalDangerCount === 1
+      ? 'Danger Sense · 1 Piece at Risk'
+      : `Danger Sense · ${totalDangerCount} Pieces at Risk`;
+  const prompt =
+    totalDangerCount === 1
+      ? 'Pause and scan the whole board before moving — one of your pieces is undefended or faces a losing capture.'
+      : `Pause and scan the whole board before moving — ${totalDangerCount} of your pieces are undefended or face losing captures.`;
+
+  return {
+    mode,
+    hangingCount,
+    losingExchangeCount,
+    totalDangerCount,
+    boardHighlights: new Map(),
+    items: [],
+    headline,
+    prompt,
   };
 }
 

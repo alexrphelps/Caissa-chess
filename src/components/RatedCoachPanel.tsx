@@ -2,9 +2,11 @@ import React, { useMemo, useState } from 'react';
 import { MoveClassification } from '../chess/gameReview';
 import { OpeningPrinciplesReport } from '../chess/openingAssistant';
 import {
+  DangerRadarMode,
   getRatedCoachTier,
   LEAK_CATEGORY_META,
   RatedConceptHint,
+  RatedDangerRadarReport,
 } from '../chess/ratedCoach';
 import {
   MIN_RATED_PLAYER_MOVES,
@@ -26,12 +28,16 @@ interface RatedCoachPanelProps {
   activeConceptHint: RatedConceptHint | null;
   undoNudgeText: string | null;
   openingPrinciplesReport: OpeningPrinciplesReport;
+  dangerRadar: RatedDangerRadarReport;
+  dangerRadarTierMode: DangerRadarMode;
+  dangerRadarEnabled: boolean;
   panelWidthPx?: number;
   isDesktopSplit: boolean;
   onHidePanel: () => void;
   onRequestConceptHint: () => void;
   onRevealHintPiece: () => void;
   onDismissUndoNudge: () => void;
+  onToggleDangerRadar: () => void;
   onConvertToSparring: (rewindToPly?: number) => void;
 }
 
@@ -71,12 +77,16 @@ export const RatedCoachPanel: React.FC<RatedCoachPanelProps> = ({
   activeConceptHint,
   undoNudgeText,
   openingPrinciplesReport,
+  dangerRadar,
+  dangerRadarTierMode,
+  dangerRadarEnabled,
   panelWidthPx,
   isDesktopSplit,
   onHidePanel,
   onRequestConceptHint,
   onRevealHintPiece,
   onDismissUndoNudge,
+  onToggleDangerRadar,
   onConvertToSparring,
 }) => {
   const [confirmingSparring, setConfirmingSparring] = useState(false);
@@ -163,6 +173,111 @@ export const RatedCoachPanel: React.FC<RatedCoachPanelProps> = ({
 
       {/* Scrollable Body */}
       <div className="flex-1 overflow-y-auto px-4 py-3.5 space-y-4">
+        {/* 2-Stage Piece Danger Radar (<900 Direct Highlight, 900-1299 Non-Spoiler Danger Sense, 1300+ Off) */}
+        {isPlaying && dangerRadarTierMode !== 'off' && (
+          <section
+            data-testid="rated-danger-radar-section"
+            data-radar-tier-mode={dangerRadarTierMode}
+            className="space-y-2 pb-3.5 border-b border-[#223029]"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <span className="text-xs font-semibold text-[#F4EFE6]">
+                  {dangerRadarTierMode === 'direct_highlight'
+                    ? 'Hanging-Piece Radar'
+                    : 'Danger Sense'}
+                </span>
+                <span className="ml-2 text-[11px] font-mono text-[#8E8779] tabular-nums">
+                  {dangerRadarTierMode === 'direct_highlight'
+                    ? '<900 Elo'
+                    : '900–1299 Elo'}
+                </span>
+              </div>
+              <button
+                type="button"
+                data-testid="rated-danger-radar-toggle"
+                onClick={onToggleDangerRadar}
+                aria-pressed={dangerRadarEnabled}
+                className={`px-2 py-0.5 rounded border text-[11px] font-mono font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  dangerRadarEnabled
+                    ? 'bg-[#1F3127] border-[#4ADE80]/45 text-[#4ADE80] hover:bg-[#273E31]'
+                    : 'bg-[#18221D] border-[#2E3E35] text-[#8E8779] hover:text-[#D6CFC2]'
+                }`}
+              >
+                {dangerRadarEnabled ? 'On' : 'Off'}
+              </button>
+            </div>
+
+            {!dangerRadarEnabled ? (
+              <p
+                data-testid="rated-danger-radar-paused"
+                className="text-[11px] text-[#8E8779] leading-snug"
+              >
+                Paused for stricter practice. Toggle On anytime below 1300 Elo.
+              </p>
+            ) : !isPlayerTurn || isAIThinking ? (
+              <p className="text-[11px] text-[#8E8779] leading-snug">
+                Scanning once your turn begins...
+              </p>
+            ) : dangerRadar.totalDangerCount > 0 ? (
+              <div
+                data-testid="rated-danger-radar-alert"
+                data-radar-mode={dangerRadar.mode}
+                className={`p-3 rounded-lg border space-y-2 ${
+                  dangerRadar.mode === 'direct_highlight'
+                    ? 'bg-[#261617] border-[#F87171]/55'
+                    : 'bg-[#241E12] border-[#C6923A]/65'
+                }`}
+              >
+                <div
+                  className={`text-xs font-mono font-bold tabular-nums ${
+                    dangerRadar.mode === 'direct_highlight'
+                      ? 'text-[#FCA5A5]'
+                      : 'text-[#FACC15]'
+                  }`}
+                >
+                  {dangerRadar.headline}
+                </div>
+                <p className="text-[11px] text-[#EADBC8] leading-relaxed">
+                  {dangerRadar.prompt}
+                </p>
+                {dangerRadar.mode === 'direct_highlight' &&
+                  dangerRadar.items.length > 0 && (
+                    <ul
+                      data-testid="rated-danger-radar-items"
+                      className="space-y-1 pt-1 border-t border-[#442426]"
+                    >
+                      {dangerRadar.items.slice(0, 3).map((item) => (
+                        <li
+                          key={item.square}
+                          className="text-[11px] text-[#F4EFE6] leading-snug flex items-baseline justify-between gap-2"
+                        >
+                          <span className="truncate">{item.label}</span>
+                          <span
+                            className={`font-mono text-[10px] font-bold uppercase shrink-0 ${
+                              item.level === 'critical'
+                                ? 'text-[#F87171]'
+                                : 'text-[#FB923C]'
+                            }`}
+                          >
+                            {item.level === 'critical' ? 'Hanging' : 'Risk'}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+              </div>
+            ) : (
+              <p
+                data-testid="rated-danger-radar-clear"
+                className="text-[11px] text-[#86EFAC]/85 leading-snug"
+              >
+                {dangerRadar.prompt}
+              </p>
+            )}
+          </section>
+        )}
+
         {/* Shared Lifeline & Concept Hint Control */}
         <section className="space-y-2.5 pb-3.5 border-b border-[#223029]">
           <div className="flex items-baseline justify-between gap-2">
