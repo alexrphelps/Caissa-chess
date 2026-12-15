@@ -1,11 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createInitialGameState, generateLegalMoves, makeMove } from './engine';
+import {
+  canUndoState,
+  createInitialGameState,
+  generateLegalMoves,
+  makeMove,
+  rewindStateStack,
+} from './engine';
 import {
   createEngineProfileFromElo,
   createRatedOpponentProfileFromElo,
   interpolateEngineConfigFromElo,
 } from './evaluation';
+import {
+  buildStateStackUpToPly,
+  convertStateStackToParsedPgnGame,
+} from './pgnParser';
 import {
   applyRatedMatchResult,
   calculateNextOpponentElo,
@@ -17,11 +27,15 @@ import {
   getRankTierForRating,
   getUndoAllowanceForRating,
   isBlunderAlertEnabledForRating,
+  isRatedReplayOrigin,
   isSevereBlunderPly,
   parseJourneyProfile,
+  resolveReplayBranchState,
   scoreSinglePlayerPly,
   ScoredPlayerPly,
+  shouldResumeSessionAsRated,
   STARTING_TIER_OPTIONS,
+  stripRatedEngineProfileMetadata,
 } from './ratedJourney';
 import {
   createStoredSession,
@@ -528,3 +542,146 @@ test('Rated Journey AI curve scales smoothly across 600-1450 Elo without a 950-1
   assert.ok(c1000.errorMarginCentipawns > c1100.errorMarginCentipawns);
   assert.ok(c1100.errorMarginCentipawns > c1450.errorMarginCentipawns);
 });
+
+test('branching from a finished Rated Journey replay converts to an unrated Custom Match with unlimited undo and Tactical Coach unlocked', () => {
+  // Play Fool's Mate to produce a completed game stack
+  const stack: GameState[] = [createInitialGameState()];
+  const playUci = (from: string, to: string) => {
+    const curr = stack[stack.length - 1];
+    const mv = generateLegalMoves(curr).find(
+      (m) => m.from === from && m.to === to
+    );
+    assert.ok(mv, `Expected legal move ${from}${to}`);
+    stack.push(makeMove(curr, mv));
+  };
+  playUci('f2', 'f3');
+  playUci('e7', 'e5');
+  playUci('g2', 'g4');
+  playUci('d8', 'h4');
+  assert.equal(stack[stack.length - 1].status, 'checkmate');
+
+  // Simulate Rated Journey opponent profile with legacy Rated Challenger label
+  const ratedOpponentProfile = {
+    ...createRatedOpponentProfileFromElo(1650),
+    label: 'Rated Challenger (1650 Elo)',
+  };
+
+  const replayGame = convertStateStackToParsedPgnGame({
+    stateStack: stack,
+    gameMode: 'ai',
+    playerColor: 'w',
+    engineProfile: ratedOpponentProfile,
+    title: 'Rated vs. AI 1650 Elo · Loss',
+  });
+  assert.equal(isRatedReplayOrigin(replayGame), true);
+
+  // Branch back to ply 2 (before 2. g4)
+  const branchResolution = resolveReplayBranchState({
+    wasRatedJourneyGame: true,
+    engineProfile: ratedOpponentProfile,
+    replayGame,
+  });
+  assert.equal(branchResolution.isRatedJourneyGame, false);
+  assert.equal(branchResolution.originatedFromRatedMatch, true);
+  assert.equal(branchResolution.shouldEnableTacticalCoach, true);
+  assert.equal('label' in branchResolution.cleanEngineProfile, false);
+  assert.equal(branchResolution.cleanEngineProfile.elo, 1650);
+
+  // Branch stack supports unlimited undo for White, Black, and Pass & Play
+  const branchStack = buildStateStackUpToPly(replayGame, 2);
+  assert.equal(branchStack.length, 3);
+  assert.equal(branchStack[branchStack.length - 1].status, 'playing');
+  assert.equal(canUndoState(branchStack, 'ai', 'w'), true);
+  const rewoundOnce = rewindStateStack(branchStack, 'ai', 'w');
+  assert.equal(rewoundOnce.length, 1);
+
+  assert.equal(canUndoState(branchStack, 'pass_and_play', 'w'), true);
+  const rewoundPass = rewindStateStack(branchStack, 'pass_and_play', 'w');
+  assert.equal(rewoundPass.length, 2);
+
+  // Auto-saving and reloading the branched custom match does NOT resurrect ratedJourney metadata
+  const branchSession = createStoredSession({
+    stateStack: branchStack,
+    gameMode: 'ai',
+    playerColor: 'w',
+    isFlipped: false,
+    engineProfile: branchResolution.cleanEngineProfile,
+    customTitle: `${replayGame.headers.White} vs. ${replayGame.headers.Black} (Ply 2)`,
+    isAutoSave: true,
+  });
+  const restored = deserializeSession(serializeSession(branchSession));
+  assert.ok(restored);
+  assert.equal(restored.ratedJourney, undefined);
+  assert.equal(shouldResumeSessionAsRated(restored), false);
+});
+
+test('shouldResumeSessionAsRated distinguishes active rated matches from finalized or checkmated rated matches', () => {
+  const s0 = createInitialGameState();
+  const f3 = generateLegalMoves(s0).find((m) => m.from === 'f2' && m.to === 'f3')!;
+  const s1 = makeMove(s0, f3);
+  const e5 = generateLegalMoves(s1).find((m) => m.from === 'e7' && m.to === 'e5')!;
+  const s2 = makeMove(s1, e5);
+  const g4 = generateLegalMoves(s2).find((m) => m.from === 'g2' && m.to === 'g4')!;
+  const s3 = makeMove(s2, g4);
+  const qh4 = generateLegalMoves(s3).find((m) => m.from === 'd8' && m.to === 'h4')!;
+  const s4 = makeMove(s3, qh4);
+
+  const activeRated = createStoredSession({
+    stateStack: [s0, s1, s2],
+    gameMode: 'ai',
+    playerColor: 'w',
+    isFlipped: false,
+    engineProfile: createRatedOpponentProfileFromElo(1650),
+    ratedJourney: {
+      opponentElo: 1650,
+      undosAllowed: 0,
+      undosRemaining: 0,
+      undosUsed: 0,
+      isFinalized: false,
+    },
+  });
+  assert.equal(shouldResumeSessionAsRated(activeRated), true);
+
+  const finalizedResignedRated = createStoredSession({
+    stateStack: [s0, s1, s2],
+    gameMode: 'ai',
+    playerColor: 'w',
+    isFlipped: false,
+    engineProfile: createRatedOpponentProfileFromElo(1650),
+    ratedJourney: {
+      opponentElo: 1650,
+      undosAllowed: 0,
+      undosRemaining: 0,
+      undosUsed: 0,
+      isFinalized: true,
+    },
+  });
+  assert.equal(shouldResumeSessionAsRated(finalizedResignedRated), false);
+
+  const checkmatedRated = createStoredSession({
+    stateStack: [s0, s1, s2, s3, s4],
+    gameMode: 'ai',
+    playerColor: 'w',
+    isFlipped: false,
+    engineProfile: createRatedOpponentProfileFromElo(1650),
+    ratedJourney: {
+      opponentElo: 1650,
+      undosAllowed: 0,
+      undosRemaining: 0,
+      undosUsed: 0,
+      isFinalized: false,
+    },
+  });
+  assert.equal(shouldResumeSessionAsRated(checkmatedRated), false);
+
+  // Standard profile strip preserves config while removing legacy label
+  const dirtyProfile = {
+    ...createEngineProfileFromElo(1200),
+    label: 'Rated Challenger (1200 Elo)',
+  };
+  const clean = stripRatedEngineProfileMetadata(dirtyProfile);
+  assert.equal('label' in clean, false);
+  assert.equal(clean.elo, 1200);
+  assert.deepEqual(clean.config, dirtyProfile.config);
+});
+

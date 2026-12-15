@@ -19,7 +19,14 @@ import {
   MatchPhaseMetrics,
   RatedDebriefMoment,
 } from './ratedCoach';
-import { Color, GameState, PromotionPieceType, Square, StoredGameSession } from './types';
+import {
+  Color,
+  EngineProfileState,
+  GameState,
+  PromotionPieceType,
+  Square,
+  StoredGameSession,
+} from './types';
 
 export const RATED_JOURNEY_STORAGE_KEY = 'caissa_rated_journey_profile';
 export const MIN_RATED_PLAYER_MOVES = 6;
@@ -1428,3 +1435,100 @@ export function clearJourneyProfile(): RatedJourneyProfile {
   }
   return createUninitializedJourneyProfile();
 }
+
+/**
+ * Strips any hidden Rated Journey opponent metadata (such as legacy
+ * `label: "Rated Challenger (...)"` tags) while preserving the exact Elo,
+ * preset, and engine configuration so branched custom matches never falsely
+ * resurrect Rated Journey locks when auto-saved and reloaded.
+ */
+export function stripRatedEngineProfileMetadata(
+  profile: EngineProfileState
+): EngineProfileState {
+  return {
+    elo: profile.elo,
+    presetId: profile.presetId,
+    isCustom: profile.isCustom,
+    activeSavedProfileId: profile.activeSavedProfileId,
+    config: {
+      ...profile.config,
+      evalWeights: { ...profile.config.evalWeights },
+    },
+  };
+}
+
+/**
+ * Returns true strictly when a stored session represents an active,
+ * non-finalized Rated Journey match still in progress. Finished or finalized
+ * rated matches return false so they open as unrated custom matches with full
+ * undo and Tactical Coach access.
+ */
+export function shouldResumeSessionAsRated(
+  session: StoredGameSession | null | undefined
+): boolean {
+  if (!session?.ratedJourney) return false;
+  if (session.ratedJourney.isFinalized) return false;
+  const latestState =
+    session.stateStack.length > 0
+      ? session.stateStack[session.stateStack.length - 1]
+      : undefined;
+  const effectiveStatus = latestState?.status ?? session.status;
+  return effectiveStatus === 'playing';
+}
+
+export interface ReplayOriginLike {
+  headers?: {
+    Event?: string;
+    White?: string;
+    Black?: string;
+  };
+  description?: string;
+}
+
+/**
+ * Detects whether a replayed game came from an archived Rated Journey match.
+ */
+export function isRatedReplayOrigin(
+  game: ReplayOriginLike | null | undefined
+): boolean {
+  if (!game) return false;
+  const event = game.headers?.Event ?? '';
+  const white = game.headers?.White ?? '';
+  const black = game.headers?.Black ?? '';
+  const desc = game.description ?? '';
+  return (
+    event.startsWith('Rated vs. AI ') ||
+    white.includes('Rated Challenger') ||
+    black.includes('Rated Challenger') ||
+    desc.includes('Rated vs. AI ')
+  );
+}
+
+export interface ReplayBranchResolution {
+  isRatedJourneyGame: false;
+  cleanEngineProfile: EngineProfileState;
+  originatedFromRatedMatch: boolean;
+  shouldEnableTacticalCoach: boolean;
+}
+
+/**
+ * Resolves the match configuration when branching from Replay Studio into live
+ * play. Branching from any replay — including a finished Rated Journey match —
+ * always creates an unrated custom match with unlimited undos and full
+ * Tactical Coach unlocked.
+ */
+export function resolveReplayBranchState(params: {
+  wasRatedJourneyGame: boolean;
+  engineProfile: EngineProfileState;
+  replayGame?: ReplayOriginLike | null;
+}): ReplayBranchResolution {
+  const originatedFromRatedMatch =
+    params.wasRatedJourneyGame || isRatedReplayOrigin(params.replayGame);
+  return {
+    isRatedJourneyGame: false,
+    cleanEngineProfile: stripRatedEngineProfileMetadata(params.engineProfile),
+    originatedFromRatedMatch,
+    shouldEnableTacticalCoach: originatedFromRatedMatch,
+  };
+}
+

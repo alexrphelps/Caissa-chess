@@ -87,11 +87,14 @@ import {
   RatedMatchOutcome,
   RatedMatchResultSummary,
   RatedMatchTermination,
+  resolveReplayBranchState,
   SavedGamesCalibrationProgress,
   SavedGamesCalibrationResult,
   saveJourneyProfile,
   ScoredPlayerPly,
+  shouldResumeSessionAsRated,
   StartingTierId,
+  stripRatedEngineProfileMetadata,
 } from './chess/ratedJourney';
 import { loadPlayerPuzzleStats } from './chess/puzzles/ratingEngine';
 import {
@@ -203,25 +206,25 @@ export default function App() {
     loadJourneyProfile()
   );
   const [isRatedJourneyGame, setIsRatedJourneyGame] = useState<boolean>(() =>
-    Boolean(initialAutostart && activeSession?.ratedJourney)
+    Boolean(initialAutostart && shouldResumeSessionAsRated(activeSession))
   );
   const [ratedMatchOpponentElo, setRatedMatchOpponentElo] = useState<number>(() =>
-    initialAutostart && activeSession?.ratedJourney
+    initialAutostart && shouldResumeSessionAsRated(activeSession) && activeSession?.ratedJourney
       ? activeSession.ratedJourney.opponentElo
       : 600
   );
   const [ratedUndosAllowed, setRatedUndosAllowed] = useState<number>(() =>
-    initialAutostart && activeSession?.ratedJourney
+    initialAutostart && shouldResumeSessionAsRated(activeSession) && activeSession?.ratedJourney
       ? activeSession.ratedJourney.undosAllowed
       : 3
   );
   const [ratedUndosRemaining, setRatedUndosRemaining] = useState<number>(() =>
-    initialAutostart && activeSession?.ratedJourney
+    initialAutostart && shouldResumeSessionAsRated(activeSession) && activeSession?.ratedJourney
       ? activeSession.ratedJourney.undosRemaining
       : 3
   );
   const [ratedUndosUsed, setRatedUndosUsed] = useState<number>(() =>
-    initialAutostart && activeSession?.ratedJourney
+    initialAutostart && shouldResumeSessionAsRated(activeSession) && activeSession?.ratedJourney
       ? activeSession.ratedJourney.undosUsed
       : 0
   );
@@ -308,7 +311,11 @@ export default function App() {
 
   // Granular Engine Profile State (persisted in localStorage, defaults to Casual 1000 or legacy saved difficulty)
   const [engineProfile, setEngineProfile] = useState<EngineProfileState>(() => {
-    if (initialAutostart && activeSession?.ratedJourney) {
+    if (
+      initialAutostart &&
+      shouldResumeSessionAsRated(activeSession) &&
+      activeSession?.ratedJourney
+    ) {
       return createRatedOpponentProfileFromElo(
         activeSession.ratedJourney.opponentElo
       );
@@ -1580,13 +1587,15 @@ export default function App() {
       setShellState('playing');
       document.body.dataset.state = 'playing';
 
+      const cleanProfile = stripRatedEngineProfileMetadata(engineProfile);
+      setEngineProfile(cleanProfile);
       const freshSession = createStoredSession({
         stateStack: initialStack,
         gameMode: nextMode,
         playerColor: nextColor,
         isFlipped: nextRotation === 180,
         boardRotation: nextRotation,
-        engineProfile,
+        engineProfile: cleanProfile,
         isAutoSave: true,
       });
       saveActiveSession(freshSession);
@@ -1923,6 +1932,7 @@ export default function App() {
       setRatedUndoNudge(null);
       setRatedScoredPlies([]);
       liveRatedScoresRef.current = {};
+      setEngineProfile(stripRatedEngineProfileMetadata(engineProfile));
       setSelectedSquare(null);
       setPendingPromotion(null);
       setPlannedArrows([]);
@@ -1948,6 +1958,7 @@ export default function App() {
       ratedUndosUsed,
       ratedCoachHintsUsed,
       ratedUndosAllowed,
+      engineProfile,
       updateUiPrefs,
       showToast,
     ]
@@ -2077,6 +2088,33 @@ export default function App() {
           : choice;
 
       clearPendingTimers();
+      ratedPlyAbortRef.current?.abort();
+      ratedFinalizeAbortRef.current?.abort();
+      liveRatedScoresRef.current = {};
+      ratedMatchFinalizedRef.current = false;
+
+      const branchResolution = resolveReplayBranchState({
+        wasRatedJourneyGame: isRatedJourneyGame,
+        engineProfile,
+        replayGame: activeReplayGame,
+      });
+
+      setIsRatedJourneyGame(branchResolution.isRatedJourneyGame);
+      setRatedCoachHintsUsed(0);
+      setRatedScoredPlies([]);
+      setActiveRatedConceptHint(null);
+      setRatedUndoNudge(null);
+      setRatedBlunderAlert(null);
+      setRatedMatchSummary(null);
+      setIsScoringRatedMatch(false);
+      setRatedScoringProgress(null);
+      setEngineProfile(branchResolution.cleanEngineProfile);
+
+      if (branchResolution.shouldEnableTacticalCoach) {
+        setHelperMode(true);
+        updateUiPrefs({ isCoachPanelOpen: true }, true);
+      }
+
       setIsAIThinking(false);
       setLastSearchStats(null);
       setSelectedSquare(null);
@@ -2104,7 +2142,7 @@ export default function App() {
         playerColor: nextPlayerColor,
         isFlipped: shouldFlip,
         boardRotation: branchRotation,
-        engineProfile,
+        engineProfile: branchResolution.cleanEngineProfile,
         customTitle: `${activeReplayGame.headers.White} vs. ${activeReplayGame.headers.Black} (Ply ${ply})`,
         isAutoSave: true,
       });
@@ -2112,12 +2150,23 @@ export default function App() {
       setActiveSession(branchSession);
       soundFX.playMove();
       showToast(
-        choice === 'both'
+        branchResolution.originatedFromRatedMatch
+          ? choice === 'both'
+            ? `Custom Match (both sides) from ply ${ply} · Undos & Coach unlocked`
+            : `Custom Match as ${choice === 'w' ? 'White' : 'Black'} from ply ${ply} · Undos & Coach unlocked`
+          : choice === 'both'
           ? `Playing as both sides from ply ${ply}`
           : `Playing as ${choice === 'w' ? 'White' : 'Black'} from ply ${ply}`
       );
     },
-    [activeReplayGame, clearPendingTimers, engineProfile, showToast]
+    [
+      activeReplayGame,
+      clearPendingTimers,
+      engineProfile,
+      isRatedJourneyGame,
+      showToast,
+      updateUiPrefs,
+    ]
   );
 
   const handleReturnToOriginalReplay = useCallback(() => {
@@ -2246,15 +2295,10 @@ export default function App() {
       setIsScoringRatedMatch(false);
       setRatedScoringProgress(null);
 
-      const latestState =
-        session.stateStack[session.stateStack.length - 1] ??
-        createInitialGameState();
       const ratedMeta = session.ratedJourney;
 
-      if (ratedMeta) {
-        const isFinished =
-          Boolean(ratedMeta.isFinalized) || latestState.status !== 'playing';
-        ratedMatchFinalizedRef.current = isFinished;
+      if (ratedMeta && shouldResumeSessionAsRated(session)) {
+        ratedMatchFinalizedRef.current = false;
         setIsRatedJourneyGame(true);
         setRatedMatchOpponentElo(ratedMeta.opponentElo);
         setRatedUndosAllowed(ratedMeta.undosAllowed);
@@ -2270,12 +2314,11 @@ export default function App() {
         );
         setEngineProfile(restoredOppProfile);
         setStateStack(session.stateStack);
-        if (!isFinished) {
-          saveActiveSession(session);
-          setActiveSession(session);
-        }
+        saveActiveSession(session);
+        setActiveSession(session);
         showToast(`Resumed Rated Journey · vs. AI ${ratedMeta.opponentElo} Elo`);
       } else {
+        const wasFinishedRated = Boolean(ratedMeta);
         ratedMatchFinalizedRef.current = false;
         setIsRatedJourneyGame(false);
         setStateStack(session.stateStack);
@@ -2284,18 +2327,52 @@ export default function App() {
         setBoardRotation(
           resolveBoardRotation(session.boardRotation, session.isFlipped)
         );
-        if (session.engineProfile) {
-          persistEngineProfile(session.engineProfile);
+        const restoredProfile = session.engineProfile
+          ? stripRatedEngineProfileMetadata(session.engineProfile)
+          : ratedMeta
+          ? stripRatedEngineProfileMetadata(
+              createRatedOpponentProfileFromElo(ratedMeta.opponentElo)
+            )
+          : null;
+        if (restoredProfile) {
+          persistEngineProfile(restoredProfile);
         }
-        saveActiveSession(session);
-        setActiveSession(session);
+        if (wasFinishedRated) {
+          setHelperMode(true);
+          updateUiPrefs({ isCoachPanelOpen: true }, true);
+          const customCopy = createStoredSession({
+            stateStack: session.stateStack,
+            gameMode: session.gameMode,
+            playerColor: session.playerColor,
+            isFlipped: session.isFlipped,
+            boardRotation: resolveBoardRotation(
+              session.boardRotation,
+              session.isFlipped
+            ),
+            engineProfile: restoredProfile ?? stripRatedEngineProfileMetadata(engineProfile),
+            customTitle: `Custom Replay · ${session.title}`,
+            isAutoSave: true,
+          });
+          saveActiveSession(customCopy);
+          setActiveSession(customCopy);
+          showToast('Loaded finished rated game as Custom Match · Undos & Coach unlocked');
+        } else {
+          saveActiveSession(session);
+          setActiveSession(session);
+        }
       }
 
       setShellState('playing');
       document.body.dataset.state = 'playing';
       soundFX.playMove();
     },
-    [clearPendingTimers, persistEngineProfile, showToast]
+    [
+      clearPendingTimers,
+      engineProfile,
+      persistEngineProfile,
+      showToast,
+      updateUiPrefs,
+    ]
   );
 
   const handleDeleteSession = useCallback((id: string) => {
