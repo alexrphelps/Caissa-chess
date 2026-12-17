@@ -179,18 +179,30 @@ const ctx = self as unknown as {
   postMessage: (message: AIWorkerResponse) => void;
 };
 
-// Persistent worker-resident FastBoard & FastSearchEngine (retains 64 MB Flat TT & aged history!)
-const workerBoard: FastBoard = getSharedFastBoard();
-const workerEngine = getSharedFastEngine();
+// Lazily resolved worker-resident FastBoard & FastSearchEngine so dedicated
+// Coach workers only allocate their own 64 MB Coach TT (not a duplicate AI TT).
+let workerBoard: FastBoard | null = null;
+let workerEngine: ReturnType<typeof getSharedFastEngine> | null = null;
+
+function ensureWorkerBoard(): FastBoard {
+  if (!workerBoard) workerBoard = getSharedFastBoard();
+  return workerBoard;
+}
+
+function ensureWorkerEngine(): ReturnType<typeof getSharedFastEngine> {
+  if (!workerEngine) workerEngine = getSharedFastEngine();
+  return workerEngine;
+}
 
 function applyUciMoveToWorkerBoard(uci: string): boolean {
+  const board = ensureWorkerBoard();
   const buf = new Int32Array(256);
-  const end = workerBoard.generateMoves(buf, 0, false);
+  const end = board.generateMoves(buf, 0, false);
   const target = uci.trim().toLowerCase();
   for (let i = 0; i < end; i++) {
     const m = buf[i];
     if (fastMoveToUci(m) === target) {
-      return workerBoard.makeMove(m);
+      return board.makeMove(m);
     }
   }
   return false;
@@ -200,20 +212,21 @@ ctx.onmessage = (event: MessageEvent<AIWorkerRequest>) => {
   const data = event.data;
 
   if (data.type === 'stop') {
-    workerEngine.requestStop();
+    workerEngine?.requestStop();
     return;
   }
 
   if (data.type === 'clear_hash') {
-    workerEngine.clearState();
+    workerEngine?.clearState();
     return;
   }
 
   if (data.type === 'position') {
+    const board = ensureWorkerBoard();
     if (data.state) {
-      workerBoard.loadGameState(data.state);
+      board.loadGameState(data.state);
     } else {
-      workerBoard.loadFen(data.fen && data.fen !== 'startpos' ? data.fen : START_FEN);
+      board.loadFen(data.fen && data.fen !== 'startpos' ? data.fen : START_FEN);
       if (data.moves && data.moves.length > 0) {
         for (const uci of data.moves) {
           applyUciMoveToWorkerBoard(uci);
@@ -224,10 +237,12 @@ ctx.onmessage = (event: MessageEvent<AIWorkerRequest>) => {
   }
 
   if (data.type === 'go') {
+    const board = ensureWorkerBoard();
+    const engine = ensureWorkerEngine();
     const cfg = resolveEngineConfig('club', data.engineConfig);
     const maxTimeMs = data.movetime ?? cfg.maxTimeMs;
     const maxDepth = data.depth ?? cfg.maxDepth;
-    const outcome = workerEngine.search(workerBoard, {
+    const outcome = engine.search(board, {
       maxDepth,
       maxTimeMs,
       softTimeMs: Math.max(20, Math.floor(maxTimeMs * 0.45)),

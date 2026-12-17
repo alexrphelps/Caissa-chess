@@ -96,15 +96,28 @@ export function evaluateFast(
 
   // 0. O(1) Lazy Evaluation fast path (5 CPU ops using incremental PeSTO accumulators)
   // Uses wider 520cp margin in endgames where passed pawns can swing eval heavily
-  if (useDefaultWeights && lazyBeta < 30000) {
-    const baseWhite =
-      (((board.matMg + board.pstMg) * mgPhase + (board.matEg + board.pstEg) * egPhase) /
-        MAX_PHASE) |
-      0;
-    const baseSide = board.side === WHITE ? baseWhite + 12 : -baseWhite + 12;
-    const lazyMargin = mgPhase <= 4 ? 520 : 340;
-    if (baseSide - lazyMargin >= lazyBeta || baseSide + lazyMargin <= lazyAlpha) {
-      return baseSide;
+  if (lazyBeta < 30000) {
+    if (useDefaultWeights) {
+      const baseWhite =
+        (((board.matMg + board.pstMg) * mgPhase + (board.matEg + board.pstEg) * egPhase) /
+          MAX_PHASE) |
+        0;
+      const baseSide = board.side === WHITE ? baseWhite + 12 : -baseWhite + 12;
+      const lazyMargin = mgPhase <= 4 ? 520 : 340;
+      if (baseSide - lazyMargin >= lazyBeta || baseSide + lazyMargin <= lazyAlpha) {
+        return baseSide;
+      }
+    } else if (weights) {
+      const baseWhite = Math.round(
+        ((board.matMg * mgPhase + board.matEg * egPhase) / MAX_PHASE) * weights.material +
+          ((board.pstMg * mgPhase + board.pstEg * egPhase) / MAX_PHASE) *
+            weights.pieceSquareTables
+      );
+      const baseSide = board.side === WHITE ? baseWhite + 12 : -baseWhite + 12;
+      const lazyMargin = mgPhase <= 4 ? 720 : 540;
+      if (baseSide - lazyMargin >= lazyBeta || baseSide + lazyMargin <= lazyAlpha) {
+        return baseSide;
+      }
     }
   }
 

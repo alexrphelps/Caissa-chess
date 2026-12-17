@@ -272,7 +272,7 @@ export function serializeCoachPlaystyleKey(
  */
 export function buildCoachEngineConfig(
   playstyle: CoachPlaystyleProfile = DEFAULT_COACH_PLAYSTYLE,
-  mode: 'fast' | 'deep' | 'threat' = 'deep',
+  mode: 'fast' | 'deep' | 'boost' | 'threat' = 'deep',
   overrides?: Partial<ChessEngineConfig>,
   isEndgamePosition = false
 ): ChessEngineConfig {
@@ -280,16 +280,26 @@ export function buildCoachEngineConfig(
   const k = safe.knobs;
 
   const defaultDepth =
-    mode === 'deep'
+    mode === 'boost'
       ? isEndgamePosition
-        ? 16
-        : 14
+        ? 24
+        : 22
+      : mode === 'deep'
+      ? isEndgamePosition
+        ? 22
+        : 20
       : mode === 'threat'
-      ? 8
-      : 6;
+      ? 10
+      : 8;
 
   const defaultTimeMs =
-    mode === 'deep' ? 1050 : mode === 'threat' ? 130 : 85;
+    mode === 'boost'
+      ? 4200
+      : mode === 'deep'
+      ? 1850
+      : mode === 'threat'
+      ? 140
+      : 85;
 
   const requestedDepth = overrides?.maxDepth;
   const maxDepth = Math.max(

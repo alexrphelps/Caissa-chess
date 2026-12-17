@@ -36,6 +36,7 @@ import {
   OpeningAnalysisResult,
 } from './chess/openingBook';
 import {
+  buildCoachEngineConfig,
   createCoachPlaystyleFromPreset,
   loadCoachPlaystyle,
   saveCoachPlaystyle,
@@ -1233,27 +1234,40 @@ export default function App() {
   const effectiveShowBoardSuggestions =
     !isRatedJourneyGame && showBoardSuggestions;
 
-  // Instant 3000+ fast tactical preview (up to 6-ply + Quiescence) so there is never an empty frame
+  // Instant 3000+ fast tactical preview (up to 8-ply + Quiescence) so there is never an empty frame
   const fastHelperAnalysis: TacticsAnalysis | null = useMemo(() => {
     if (!effectiveHelperMode || !isHumanTurn) return null;
     return analyzeTactics(gameState, undefined, coachPlaystyle);
   }, [effectiveHelperMode, isHumanTurn, gameState, coachPlaystyle]);
 
-  // Progressive 3000+ GM Deep Coach Multi-PV analysis (up to 14-16 ply + Quiescence) in the background Web Worker
+  // Progressive 3000+ GM Deep Coach Focused Multi-PV analysis (up to 20–24 ply + Quiescence) in dedicated Web Worker
   const [deepCoachState, setDeepCoachState] = useState<{
     forState: GameState;
     playstyleKey: string;
     analysis: TacticsAnalysis;
+    isBoosted?: boolean;
   } | null>(null);
+  const [isCoachBoosting, setIsCoachBoosting] = useState(false);
+  const prevCoachGameStateRef = useRef<GameState | null>(null);
+  const boostAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    // Cancel any active Go Deeper boost when the position, turn, or playstyle changes
+    if (boostAbortRef.current) {
+      boostAbortRef.current.abort();
+      boostAbortRef.current = null;
+    }
+    setIsCoachBoosting(false);
+
     if (!effectiveHelperMode || !isHumanTurn) {
       return;
     }
 
+    const isPositionChange = prevCoachGameStateRef.current !== gameState;
+    prevCoachGameStateRef.current = gameState;
+
     const abortController = new AbortController();
-    // Slight 100ms debounce so dragging playstyle sliders feels 60fps smooth before launching deep worker search
-    const debounceTimer = window.setTimeout(() => {
+    const runDeepSearch = () => {
       if (abortController.signal.aborted) return;
       computeDeepCoachAnalysis(
         gameState,
@@ -1266,10 +1280,22 @@ export default function App() {
             forState: gameState,
             playstyleKey: coachPlaystyleKey,
             analysis: deepResult,
+            isBoosted: false,
           });
         }
       });
-    }, 100);
+    };
+
+    // Launch immediately on turn/position changes; keep a light 100ms debounce only when
+    // dragging playstyle tuning sliders on the exact same board state.
+    if (isPositionChange) {
+      runDeepSearch();
+      return () => {
+        abortController.abort();
+      };
+    }
+
+    const debounceTimer = window.setTimeout(runDeepSearch, 100);
 
     return () => {
       window.clearTimeout(debounceTimer);
@@ -1277,22 +1303,85 @@ export default function App() {
     };
   }, [effectiveHelperMode, isHumanTurn, gameState, coachPlaystyle, coachPlaystyleKey]);
 
-  const helperAnalysis: TacticsAnalysis | null = useMemo(() => {
-    if (!effectiveHelperMode || !isHumanTurn) return null;
-    if (
-      deepCoachState &&
+  const isCurrentDeepReady = Boolean(
+    deepCoachState &&
       deepCoachState.forState === gameState &&
       deepCoachState.playstyleKey === coachPlaystyleKey
-    ) {
+  );
+  const isCoachDeepening =
+    effectiveHelperMode && isHumanTurn && !isCurrentDeepReady;
+  const isCoachBoosted = Boolean(
+    isCurrentDeepReady && deepCoachState?.isBoosted
+  );
+
+  const handleBoostCoachAnalysis = useCallback(() => {
+    if (!effectiveHelperMode || !isHumanTurn || isCoachBoosting) return;
+
+    if (boostAbortRef.current) {
+      boostAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    boostAbortRef.current = controller;
+    setIsCoachBoosting(true);
+
+    let pieceCount = 0;
+    for (let r = 0; r < 8; r++) {
+      for (let c = 0; c < 8; c++) {
+        if (gameState.board[r][c]) pieceCount++;
+      }
+    }
+    const boostConfig = buildCoachEngineConfig(
+      coachPlaystyle,
+      'boost',
+      undefined,
+      pieceCount <= 12
+    );
+
+    const targetState = gameState;
+    const targetPlaystyleKey = coachPlaystyleKey;
+
+    computeDeepCoachAnalysis(
+      targetState,
+      controller.signal,
+      boostConfig,
+      coachPlaystyle
+    )
+      .then((boostedResult) => {
+        if (!controller.signal.aborted && boostedResult) {
+          setDeepCoachState({
+            forState: targetState,
+            playstyleKey: targetPlaystyleKey,
+            analysis: boostedResult,
+            isBoosted: true,
+          });
+        }
+      })
+      .finally(() => {
+        if (boostAbortRef.current === controller) {
+          boostAbortRef.current = null;
+          setIsCoachBoosting(false);
+        }
+      });
+  }, [
+    effectiveHelperMode,
+    isHumanTurn,
+    isCoachBoosting,
+    gameState,
+    coachPlaystyle,
+    coachPlaystyleKey,
+  ]);
+
+  const helperAnalysis: TacticsAnalysis | null = useMemo(() => {
+    if (!effectiveHelperMode || !isHumanTurn) return null;
+    if (isCurrentDeepReady && deepCoachState) {
       return deepCoachState.analysis;
     }
     return fastHelperAnalysis;
   }, [
     effectiveHelperMode,
     isHumanTurn,
-    gameState,
+    isCurrentDeepReady,
     deepCoachState,
-    coachPlaystyleKey,
     fastHelperAnalysis,
   ]);
 
@@ -3388,6 +3477,10 @@ export default function App() {
               helperMode={helperMode}
               showBoardSuggestions={showBoardSuggestions}
               helperAnalysis={helperAnalysis}
+              isCoachDeepening={isCoachDeepening}
+              isCoachBoosting={isCoachBoosting}
+              isCoachBoosted={isCoachBoosted}
+              onBoostCoachAnalysis={handleBoostCoachAnalysis}
               openingAnalysis={openingAnalysis}
               openingPrinciplesReport={openingPrinciplesReport}
               highlightedHelperRank={highlightedHelperRank}

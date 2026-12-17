@@ -28,6 +28,8 @@ import {
 
 let workerInstance: Worker | null = null;
 let workerFailed = false;
+let coachWorkerInstance: Worker | null = null;
+let coachWorkerFailed = false;
 let nextRequestId = 1;
 
 const pendingMoveResolvers = new Map<
@@ -221,6 +223,47 @@ function getOrCreateWorker(): Worker | null {
 }
 
 /**
+ * Dedicated persistent Web Worker for Tactical Coach deep analysis.
+ * Isolated from the AI opponent worker so both keep their own 64 MB
+ * transposition tables and history tables hot across the entire match.
+ */
+function getOrCreateCoachWorker(): Worker | null {
+  if (coachWorkerFailed || typeof window === 'undefined' || typeof Worker === 'undefined') {
+    return null;
+  }
+  if (!coachWorkerInstance) {
+    try {
+      coachWorkerInstance = new Worker(new URL('./aiWorker.ts', import.meta.url), {
+        type: 'module',
+      });
+      coachWorkerInstance.onmessage = (event: MessageEvent<AIWorkerResponse>) => {
+        const msg = event.data;
+        if (msg.type === 'coach_analysis') {
+          const pending = pendingCoachResolvers.get(msg.requestId);
+          if (pending) {
+            pendingCoachResolvers.delete(msg.requestId);
+            pending.resolve(msg.analysis);
+          }
+        }
+      };
+      coachWorkerInstance.onerror = (err) => {
+        coachWorkerFailed = true;
+        for (const [, pending] of pendingCoachResolvers) {
+          pending.reject(err);
+        }
+        pendingCoachResolvers.clear();
+        coachWorkerInstance?.terminate();
+        coachWorkerInstance = null;
+      };
+    } catch {
+      coachWorkerFailed = true;
+      coachWorkerInstance = null;
+    }
+  }
+  return coachWorkerInstance;
+}
+
+/**
  * Executes the AI move search asynchronously inside a Web Worker (with graceful main-thread
  * fallback if Worker is unavailable) and applies the human-like cadence delay.
  */
@@ -342,8 +385,9 @@ export async function computeAIMoveWithCadence(
 }
 
 /**
- * Executes the Deep 3000+ GM Multi-PV Tactical Coach analysis inside the Web Worker
- * so the UI stays 60fps responsive while applying the user's playstyle tuning knobs.
+ * Executes the Deep 3000+ GM Focused Multi-PV Tactical Coach analysis inside its
+ * dedicated Web Worker so the UI stays 60fps responsive and the Coach's 64 MB
+ * transposition table stays warm across turns without colliding with the AI worker.
  */
 export async function computeDeepCoachAnalysis(
   state: GameState,
@@ -353,8 +397,11 @@ export async function computeDeepCoachAnalysis(
 ): Promise<TacticsAnalysis | null> {
   if (signal?.aborted || state.status !== 'playing') return null;
 
+  const targetMaxTimeMs = engineConfig?.maxTimeMs ?? 1850;
+  const isExtendedBoost = targetMaxTimeMs > 2500;
+
   return new Promise<TacticsAnalysis | null>((resolve) => {
-    const worker = getOrCreateWorker();
+    const worker = getOrCreateCoachWorker();
     if (!worker) {
       const timer = window.setTimeout(() => {
         if (signal?.aborted) {
@@ -364,27 +411,39 @@ export async function computeDeepCoachAnalysis(
         resolve(
           analyzeTacticsDeep(
             state,
-            undefined,
-            engineConfig?.maxTimeMs ?? 1050,
+            engineConfig?.maxDepth,
+            targetMaxTimeMs,
             engineConfig,
             coachPlaystyle
           )
         );
       }, 16);
-      signal?.addEventListener(
-        'abort',
-        () => {
-          window.clearTimeout(timer);
-          resolve(null);
-        },
-        { once: true }
-      );
+      const fallbackAbortHandler = () => {
+        window.clearTimeout(timer);
+        resolve(null);
+      };
+      signal?.addEventListener('abort', fallbackAbortHandler, { once: true });
       return;
     }
 
     const requestId = nextRequestId++;
+    const abortHandler = () => {
+      const wasInFlight = pendingCoachResolvers.delete(requestId);
+      // Only terminate if an extended "Go Deeper" boost is actively running so a quick
+      // move isn't stalled behind a 4s search. For normal searches, keep the dedicated
+      // Coach worker alive so its 64 MB transposition table stays hot across turns!
+      if (wasInFlight && isExtendedBoost && coachWorkerInstance) {
+        coachWorkerInstance.terminate();
+        coachWorkerInstance = null;
+      }
+      resolve(null);
+    };
+
+    signal?.addEventListener('abort', abortHandler, { once: true });
+
     pendingCoachResolvers.set(requestId, {
       resolve: (analysis) => {
+        signal?.removeEventListener('abort', abortHandler);
         if (signal?.aborted) {
           resolve(null);
           return;
@@ -392,6 +451,7 @@ export async function computeDeepCoachAnalysis(
         resolve(analysis);
       },
       reject: () => {
+        signal?.removeEventListener('abort', abortHandler);
         if (signal?.aborted) {
           resolve(null);
           return;
@@ -399,8 +459,8 @@ export async function computeDeepCoachAnalysis(
         resolve(
           analyzeTacticsDeep(
             state,
-            undefined,
-            engineConfig?.maxTimeMs ?? 1050,
+            engineConfig?.maxDepth,
+            targetMaxTimeMs,
             engineConfig,
             coachPlaystyle
           )
@@ -408,29 +468,12 @@ export async function computeDeepCoachAnalysis(
       },
     });
 
-    signal?.addEventListener(
-      'abort',
-      () => {
-        pendingCoachResolvers.delete(requestId);
-        if (
-          workerInstance &&
-          pendingMoveResolvers.size === 0 &&
-          pendingFullReviewResolvers.size === 0
-        ) {
-          workerInstance.terminate();
-          workerInstance = null;
-        }
-        resolve(null);
-      },
-      { once: true }
-    );
-
     const payload: AIWorkerRequest = {
       type: 'coach_analysis',
       requestId,
       state,
       maxDepth: engineConfig?.maxDepth,
-      maxTimeMs: engineConfig?.maxTimeMs ?? 1050,
+      maxTimeMs: targetMaxTimeMs,
       engineConfig,
       coachPlaystyle,
     };

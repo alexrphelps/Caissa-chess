@@ -2,7 +2,8 @@ import {
   BOARD_SIZE,
   coordsToSquare,
   findKingSquare,
-   getLegalSquareAttackers,
+  generateLegalMoves,
+  getLegalSquareAttackers,
   getSquareAttackers,
   isInsideBoard,
   isKingInCheck,
@@ -28,12 +29,13 @@ import {
   evaluateTaperedBreakdown,
   TaperedEvalBreakdown,
 } from './evaluation';
-import { lookupBookPosition } from './openingBook';
+import { getBookMoveCandidates, lookupBookPosition } from './openingBook';
 import {
   buildCoachEngineConfig,
   COACH_ENGINE_RATING_LABEL,
   DEFAULT_COACH_PLAYSTYLE,
   detectPlaystyleAlignmentNote,
+  isBalancedPlaystyle,
   sanitizeCoachPlaystyle,
 } from './coachPlaystyle';
 import {
@@ -63,6 +65,7 @@ export interface ThreatenedPieceInfo {
 export type TacticalMotifTag =
   | 'CHECKMATE'
   | 'FORCED MATE'
+  | 'TACTICAL SACRIFICE'
   | 'THREAT RESCUE'
   | 'WINNING CAPTURE'
   | 'FORK'
@@ -988,6 +991,24 @@ function computeRecommendationsWithTelemetry(
   const enemyKingCoords = enemyKingSq ? squareToCoords(enemyKingSq) : null;
   const enriched: EnrichedCandidate[] = [];
 
+  // Precompute top engine score & verified opening book candidates (first 12 plies, not in check)
+  const topEngineScore = multiPvResult.items[0]?.scoreForTurn ?? 0;
+  const bookUciPriority = new Map<string, number>();
+  if (
+    !state.inCheck &&
+    state.moveHistory.length <= 12 &&
+    isBalancedPlaystyle(activePlaystyle)
+  ) {
+    const bookCandidates = getBookMoveCandidates(state, generateLegalMoves(state));
+    bookCandidates.forEach((entry, idx) => {
+      const uci = `${entry.move.from}${entry.move.to}${entry.move.promotion ?? ''}`;
+      if (!bookUciPriority.has(uci)) {
+        // Primary mainline gets highest priority; secondary lines slightly lower
+        bookUciPriority.set(uci, Math.max(1, 26 - idx * 3));
+      }
+    });
+  }
+
   for (const item of multiPvResult.items) {
     const { move, nextState, san, scoreForTurn, seeScore } = item;
     const boardAfter = nextState.board;
@@ -1250,11 +1271,24 @@ function computeRecommendationsWithTelemetry(
       positionalBonus -
       (safeMove ? 0 : 650);
 
-    // Deep Combined Rank Score: Strictly driven by the Multi-PV Alpha-Beta + Quiescence engine evaluation
-    // (`scoreForTurn`) so the Coach has full 5-6 ply + Quiescence tactical strength, with only a
-    // <= 3cp tie-breaker for Opening Book theory and development when moves have identical engine scores.
+    // Deep Combined Rank Score: Strictly driven by the Focused Multi-PV Alpha-Beta + Quiescence
+    // engine evaluation (`scoreForTurn`).
+    // - In the first 12 plies under Balanced GM style, tactically verified Opening Book moves
+    //   within 25cp of the #1 engine move receive a small theory tie-breaker so the Coach matches
+    //   master opening lines without ever overriding a real tactical refutation (> 25cp).
+    // - NEVER apply a naive 1-ply SEE penalty to deep-search-proven moves (depth >= 4) that remain
+    //   competitive; instead recognize negative-SEE winning moves as Calculated Sacrifices!
+    const moveUci = `${move.from}${move.to}${move.promotion ?? ''}`;
+    const bookPriorityBonus =
+      scoreForTurn >= topEngineScore - 25 && scoreForTurn > -80
+        ? bookUciPriority.get(moveUci) ?? 0
+        : 0;
     const microBookTieBreaker =
-      bookEntry && safeMove && state.fullMoveNumber <= 10 ? 2 : 0;
+      bookPriorityBonus > 0
+        ? bookPriorityBonus
+        : bookEntry && safeMove && state.fullMoveNumber <= 10
+        ? 2
+        : 0;
     const microPositionalTieBreaker = Math.min(
       1,
       Math.max(0, Math.round(positionalBonus * 0.02))
@@ -1263,8 +1297,22 @@ function computeRecommendationsWithTelemetry(
       scoreForTurn + microBookTieBreaker + microPositionalTieBreaker;
 
     if (!safeMove && seeScore < -150 && scoreForTurn < MATE_THRESHOLD) {
-      combinedRankScore -= 150;
-      reasons.unshift(`Warning: places ${pieceName} on an unsafe square`);
+      const isDeepProvenSacrifice =
+        multiPvResult.depth >= 4 &&
+        scoreForTurn >= topEngineScore - 60 &&
+        scoreForTurn >= -80;
+
+      if (isDeepProvenSacrifice) {
+        motif = 'TACTICAL SACRIFICE';
+        reasons.unshift(
+          `Calculated sacrifice on ${move.to} (verified ${multiPvResult.depth}p deep)`
+        );
+      } else if (multiPvResult.depth < 4 || scoreForTurn < -150) {
+        if (multiPvResult.depth < 4) {
+          combinedRankScore -= 150;
+        }
+        reasons.unshift(`Warning: places ${pieceName} on an unsafe square`);
+      }
     }
 
     const primaryReason =
@@ -1484,7 +1532,7 @@ export function analyzeTactics(
 export function analyzeTacticsDeep(
   state: GameState,
   maxDepth?: number,
-  maxTimeMs = 1050,
+  maxTimeMs = 1850,
   engineConfig?: Partial<ChessEngineConfig>,
   coachPlaystyle?: CoachPlaystyleProfile
 ): TacticsAnalysis {
@@ -1518,8 +1566,8 @@ export function analyzeTacticsDeep(
     'threat',
     {
       ...engineConfig,
-      maxDepth: Math.min(8, deepCoachConfig.maxDepth),
-      maxTimeMs: 130,
+      maxDepth: Math.min(10, deepCoachConfig.maxDepth),
+      maxTimeMs: 140,
     },
     isEndgamePos
   );

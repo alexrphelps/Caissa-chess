@@ -231,6 +231,12 @@ export interface FastSearchOptions {
   maxNodes?: number;
   config: ChessEngineConfig;
   multiPv?: number;
+  /**
+   * When true and multiPv > 1, runs full Single-PV PVS + Aspiration + LMR for #1 Best Move
+   * first, then exclusion-based Single-PV passes for #2/#3 reusing the hot TT.
+   * Eliminates the 2-3 ply Multi-PV depth penalty on the #1 recommended move.
+   */
+  focusedMultiPv?: boolean;
   onInfo?: (info: SearchInfoEvent) => void;
   rng?: () => number;
   /** Softmax temperature / top-N randomness for calibrated lower Elo levels */
@@ -242,6 +248,7 @@ export interface FastMultiPVLine {
   uci: string;
   score: number; // Side to move perspective (internal scale mapped to app scale)
   pv: FastMove[];
+  depth?: number;
 }
 
 export interface FastSearchOutcome {

@@ -16,6 +16,7 @@ import {
   packTTMove,
   PAWN,
   QUEEN,
+  SearchInfoEvent,
   sq88To64,
 } from './types';
 import { EvalWeights } from '../types';
@@ -83,6 +84,10 @@ export class FastSearchEngine {
   // Triangular PV table
   private readonly pvTable = new Int32Array((MAX_PLY + 8) * (MAX_PLY + 8));
   private readonly pvLength = new Int32Array(MAX_PLY + 8);
+
+  // Root move exclusion list for Focused Multi-PV (zero-allocation)
+  private readonly rootExcludeMoves = new Int32Array(8);
+  private rootExcludeCount = 0;
 
   // Active search runtime state
   private nodes = 0;
@@ -602,6 +607,16 @@ export class FastSearchEngine {
 
     for (let i = start; i < end; i++) {
       const m = this.pickNextMove(i, end);
+      if (ply === 0 && this.rootExcludeCount > 0) {
+        let excluded = false;
+        for (let ex = 0; ex < this.rootExcludeCount; ex++) {
+          if (m === this.rootExcludeMoves[ex]) {
+            excluded = true;
+            break;
+          }
+        }
+        if (excluded) continue;
+      }
       const isCapture = ((m >> 14) & 0xf) !== 0;
       const isPromo = ((m >> 18) & 0x7) !== 0;
       const isQuiet = !isCapture && !isPromo;
@@ -815,7 +830,12 @@ export class FastSearchEngine {
     }
 
     // 9. Store in Flat TypedArray Transposition Table
-    if (this.enableTT && !this.aborted) {
+    // Never overwrite root TT entry while searching with excluded moves (Focused Multi-PV passes #2/#3)
+    if (
+      this.enableTT &&
+      !this.aborted &&
+      !(ply === 0 && this.rootExcludeCount > 0)
+    ) {
       const flag =
         bestScore <= alphaOrig
           ? TT_ALPHA
@@ -904,13 +924,29 @@ export class FastSearchEngine {
     );
     const maxDepth = Math.max(1, Math.min(MAX_PLY - 4, options.maxDepth));
 
-    // If Multi-PV > 1 or lower-Elo softmax/error selection is active, use root-scored Multi-PV loop
-    const needRootScores =
-      multiPvCount > 1 ||
+    const useLowerEloSelection =
       (cfg.errorProbability > 0 && cfg.errorMarginCentipawns > 0) ||
       (options.softmaxTemp !== undefined && options.softmaxTemp > 0);
 
-    if (needRootScores) {
+    // Focused Single-PV + Exclusion Multi-PV: gives #1 Best Move 100% pure Single-PV PVS +
+    // Aspiration + LMR + Check Extensions (matching/exceeding 3000 AI depth), then computes
+    // #2/#3 via exclusion passes reusing the hot TT.
+    if (
+      multiPvCount > 1 &&
+      !useLowerEloSelection &&
+      options.focusedMultiPv !== false
+    ) {
+      return this.searchFocusedMultiPV(
+        board,
+        legalMoves,
+        maxDepth,
+        multiPvCount,
+        options
+      );
+    }
+
+    // If Multi-PV > 1 (legacy mode) or lower-Elo softmax/error selection is active, use root-scored loop
+    if (multiPvCount > 1 || useLowerEloSelection) {
       return this.searchRootMultiPV(
         board,
         legalMoves,
@@ -921,6 +957,7 @@ export class FastSearchEngine {
     }
 
     // Fast single-PV Iterative Deepening with Aspiration Windows
+    this.rootExcludeCount = 0;
     let bestMove = legalMoves[0];
     let bestScore = 0;
     let completedDepth = 0;
@@ -1255,6 +1292,312 @@ export class FastSearchEngine {
       ttHits: this.ttHits,
       elapsedMs: totalMs,
       pv: movePvs[chosenIdx],
+      multiPvLines,
+    };
+  }
+
+  /**
+   * Runs a single Iterative Deepening PVS + Aspiration Window pass (respecting `rootExcludeMoves`).
+   * Used by `searchFocusedMultiPV` so every candidate line benefits from full PVS, Aspiration
+   * Windows, LMR, Check Extensions, and shared TT reuse.
+   */
+  private runSinglePVPass(
+    board: FastBoard,
+    fallbackMove: FastMove,
+    maxDepth: number,
+    passHardDeadlineMs: number,
+    passSoftDeadlineMs: number,
+    onInfo?: (info: SearchInfoEvent) => void
+  ): {
+    move: FastMove;
+    score: number;
+    depth: number;
+    pv: FastMove[];
+  } {
+    let bestMove = fallbackMove;
+    let bestScore = 0;
+    let completedDepth = 0;
+    let bestPv: FastMove[] = [bestMove];
+
+    this.aborted = false;
+    this.hardTimeMs = Math.max(
+      10,
+      passHardDeadlineMs - this.startTimeMs
+    );
+
+    for (let d = 1; d <= maxDepth; d++) {
+      if (d >= 2) {
+        if (performance.now() >= passSoftDeadlineMs) {
+          break;
+        }
+        if (this.maxNodes > 0 && this.nodes >= this.maxNodes) {
+          break;
+        }
+        if (this.stopRequested) {
+          break;
+        }
+      }
+
+      let alpha = -INTERNAL_INF;
+      let beta = INTERNAL_INF;
+      let delta = 25;
+
+      if (d >= 4 && Math.abs(bestScore) < INTERNAL_MATE_BOUND - 100) {
+        alpha = Math.max(-INTERNAL_INF, bestScore - delta);
+        beta = Math.min(INTERNAL_INF, bestScore + delta);
+      }
+
+      let iterScore = 0;
+      while (true) {
+        iterScore = this.negamax(board, d, 0, alpha, beta, true);
+        if (this.aborted) break;
+
+        if (iterScore <= alpha) {
+          alpha =
+            delta >= 800
+              ? -INTERNAL_INF
+              : Math.max(-INTERNAL_INF, alpha - delta);
+          delta = delta * 2;
+        } else if (iterScore >= beta) {
+          beta =
+            delta >= 800
+              ? INTERNAL_INF
+              : Math.min(INTERNAL_INF, beta + delta);
+          delta = delta * 2;
+        } else {
+          break;
+        }
+      }
+
+      if (this.aborted) {
+        if (completedDepth === 0 && this.pvLength[0] > 0) {
+          bestMove = this.pvTable[0];
+          bestScore = iterScore;
+          completedDepth = 1;
+          bestPv = this.extractRootPV();
+        }
+        break;
+      }
+
+      completedDepth = d;
+      bestScore = iterScore;
+      if (this.pvLength[0] > 0) {
+        bestMove = this.pvTable[0];
+        bestPv = this.extractRootPV();
+      }
+
+      if (onInfo) {
+        const elapsedMs = Math.max(1, performance.now() - this.startTimeMs);
+        const isMate = Math.abs(bestScore) >= INTERNAL_MATE_BOUND;
+        const matePlies = isMate
+          ? INTERNAL_MATE - Math.abs(bestScore)
+          : undefined;
+        onInfo({
+          depth: completedDepth,
+          seldepth: this.seldepth,
+          score: mapInternalScoreToAppScore(bestScore),
+          isMate,
+          mateInPlies: matePlies,
+          nodes: this.nodes,
+          nps: Math.round((this.nodes * 1000) / elapsedMs),
+          timeMs: Math.round(elapsedMs),
+          ttHits: this.ttHits,
+          pvUci: bestPv.map(fastMoveToUci),
+        });
+      }
+
+      if (
+        Math.abs(bestScore) >= INTERNAL_MATE_BOUND &&
+        INTERNAL_MATE - Math.abs(bestScore) <= d
+      ) {
+        break;
+      }
+    }
+
+    return {
+      move: bestMove,
+      score: bestScore,
+      depth: Math.max(1, completedDepth),
+      pv: bestPv.length > 0 ? bestPv : [bestMove],
+    };
+  }
+
+  /**
+   * Focused Multi-PV Search:
+   * - Pass 1 (#1 Best Move): Full Single-PV PVS + Aspiration Windows + LMR + Check Extensions
+   *   consuming ~68-74% of the time budget so #1 matches or exceeds single-PV 3000+ AI strength.
+   * - Pass 2..K (#2/#3 Alternatives): Exclusion-based Single-PV passes reusing the hot 64 MB TT
+   *   and history tables built by Pass 1 (never overwriting the root TT entry).
+   */
+  private searchFocusedMultiPV(
+    board: FastBoard,
+    legalMoves: FastMove[],
+    maxDepth: number,
+    multiPvCount: number,
+    options: FastSearchOptions
+  ): FastSearchOutcome {
+    const overallHardMs = this.hardTimeMs;
+    const overallHardDeadline = this.startTimeMs + overallHardMs;
+    const targetLines = Math.min(multiPvCount, legalMoves.length, 8);
+
+    const collected: {
+      move: FastMove;
+      score: number;
+      depth: number;
+      pv: FastMove[];
+    }[] = [];
+
+    this.rootExcludeCount = 0;
+
+    try {
+      for (let lineIdx = 0; lineIdx < targetLines; lineIdx++) {
+        if (this.stopRequested) break;
+
+        // Pick first non-excluded legal move as safe fallback
+        let fallbackMove = 0;
+        for (let i = 0; i < legalMoves.length; i++) {
+          const cand = legalMoves[i];
+          let isEx = false;
+          for (let ex = 0; ex < this.rootExcludeCount; ex++) {
+            if (cand === this.rootExcludeMoves[ex]) {
+              isEx = true;
+              break;
+            }
+          }
+          if (!isEx) {
+            fallbackMove = cand;
+            break;
+          }
+        }
+        if (fallbackMove === 0) break;
+
+        const now = performance.now();
+        const remainingHard = Math.max(15, overallHardDeadline - now);
+        const remainingLines = targetLines - lineIdx;
+
+        let passHardMs: number;
+        let passSoftMs: number;
+        let passMaxDepth = maxDepth;
+
+        if (lineIdx === 0) {
+          // Primary #1 Best Move gets lion's share of budget so it matches/beats 3000 AI!
+          const primaryShare = targetLines === 2 ? 0.76 : 0.72;
+          // Reserve minimal guaranteed floor for secondary lines so they always get >= 1 depth
+          const reserveForOthers = Math.min(
+            Math.floor(overallHardMs * 0.24),
+            (targetLines - 1) * 45
+          );
+          passHardMs = Math.max(
+            20,
+            Math.min(
+              Math.floor(overallHardMs * primaryShare),
+              overallHardMs - reserveForOthers
+            )
+          );
+          // Do not double-multiply overallSoftMs by primaryShare; derive directly from passHardMs
+          passSoftMs = Math.max(18, Math.floor(passHardMs * 0.76));
+          if (legalMoves.length === 1) {
+            passMaxDepth = Math.min(maxDepth, 4);
+          }
+        } else {
+          // Secondary lines reuse the hot TT from Pass 1 and split remaining budget cleanly
+          const share = remainingLines === 1 ? 1.0 : 0.58;
+          passHardMs = Math.max(15, Math.floor(remainingHard * share));
+          passSoftMs = Math.max(12, Math.floor(passHardMs * 0.62));
+          // Cap secondary line depth to previous line's depth so it never out-depths #1 needlessly
+          const prevDepth = collected[lineIdx - 1]?.depth ?? maxDepth;
+          passMaxDepth = Math.max(1, Math.min(maxDepth, prevDepth));
+        }
+
+        const passHardDeadline = Math.min(overallHardDeadline, now + passHardMs);
+        const passSoftDeadline = Math.min(passHardDeadline, now + passSoftMs);
+
+        const res = this.runSinglePVPass(
+          board,
+          fallbackMove,
+          passMaxDepth,
+          passHardDeadline,
+          passSoftDeadline,
+          lineIdx === 0 ? options.onInfo : undefined
+        );
+
+        collected.push(res);
+        this.rootExcludeMoves[this.rootExcludeCount++] = res.move;
+
+        // If Pass 1 found an immediate Mate-in-1, no need to burn budget on losing alternatives
+        if (lineIdx === 0 && res.score >= INTERNAL_MATE - 1) {
+          break;
+        }
+      }
+    } finally {
+      this.rootExcludeCount = 0;
+      this.hardTimeMs = overallHardMs;
+    }
+
+    if (collected.length === 0) {
+      const fb = legalMoves[0];
+      collected.push({ move: fb, score: 0, depth: 1, pv: [fb] });
+    }
+
+    // Inversion & horizon guard:
+    // Only promote a secondary line above an earlier line if it reached equal/greater depth
+    // with a strictly better score, OR found a forced mate strictly better than the earlier line.
+    // Otherwise clamp shallower horizon mirages to preserve strict monotonic ranking (#1 >= #2 >= #3).
+    const primary = collected[0];
+    for (let i = 1; i < collected.length; i++) {
+      const cand = collected[i];
+      const beatsAtSameDepth =
+        cand.depth >= primary.depth && cand.score > primary.score;
+      const beatsWithForcedMate =
+        cand.score >= INTERNAL_MATE_BOUND && cand.score > primary.score;
+
+      if (beatsAtSameDepth || beatsWithForcedMate) {
+        collected[i] = collected[0];
+        collected[0] = cand;
+      } else if (cand.depth < primary.depth && cand.score > collected[0].score) {
+        cand.score = collected[0].score - 1;
+      }
+    }
+
+    // Ensure secondary lines (#2 vs #3) stay monotonically ordered as well
+    if (collected.length >= 3) {
+      if (
+        collected[2].depth >= collected[1].depth &&
+        collected[2].score > collected[1].score
+      ) {
+        const tmp = collected[1];
+        collected[1] = collected[2];
+        collected[2] = tmp;
+      } else if (
+        collected[2].depth < collected[1].depth &&
+        collected[2].score > collected[1].score
+      ) {
+        collected[2].score = collected[1].score - 1;
+      }
+    }
+
+    const multiPvLines: FastMultiPVLine[] = collected.map((entry) => ({
+      move: entry.move,
+      uci: fastMoveToUci(entry.move),
+      score: mapInternalScoreToAppScore(entry.score),
+      pv: entry.pv,
+      depth: entry.depth,
+    }));
+
+    const best = collected[0];
+    const totalMs = Math.max(1, Math.round(performance.now() - this.startTimeMs));
+
+    return {
+      bestMove: best.move,
+      bestUci: fastMoveToUci(best.move),
+      score: mapInternalScoreToAppScore(best.score),
+      depth: Math.max(1, best.depth),
+      seldepth: this.seldepth,
+      nodes: this.nodes,
+      nps: Math.round((this.nodes * 1000) / totalMs),
+      ttHits: this.ttHits,
+      elapsedMs: totalMs,
+      pv: best.pv,
       multiPvLines,
     };
   }

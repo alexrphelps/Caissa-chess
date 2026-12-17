@@ -2111,6 +2111,10 @@ export const TacticalCoachPanel: React.FC<{
   helperMode: boolean;
   showBoardSuggestions: boolean;
   helperAnalysis: TacticsAnalysis | null;
+  isCoachDeepening?: boolean;
+  isCoachBoosting?: boolean;
+  isCoachBoosted?: boolean;
+  onBoostCoachAnalysis?: () => void;
   openingAnalysis: OpeningAnalysisResult;
   openingPrinciplesReport?: OpeningPrinciplesReport;
   highlightedHelperRank: 1 | 2 | 3 | null;
@@ -2136,6 +2140,10 @@ export const TacticalCoachPanel: React.FC<{
   helperMode,
   showBoardSuggestions,
   helperAnalysis,
+  isCoachDeepening = false,
+  isCoachBoosting = false,
+  isCoachBoosted = false,
+  onBoostCoachAnalysis,
   openingAnalysis,
   openingPrinciplesReport,
   highlightedHelperRank,
@@ -2211,13 +2219,36 @@ export const TacticalCoachPanel: React.FC<{
           {helperMode && displayAnalysis && (
             <span
               data-testid="coach-engine-depth-badge"
-              className="text-[11px] font-mono text-[#C6923A] font-semibold whitespace-nowrap tabular-nums"
+              data-deepening={isCoachDeepening || isCoachBoosting ? 'true' : 'false'}
+              data-boosted={isCoachBoosted ? 'true' : 'false'}
+              className={`inline-flex items-center gap-1 text-[11px] font-mono font-semibold whitespace-nowrap tabular-nums ${
+                isCoachBoosting
+                  ? 'text-[#38BDF8]'
+                  : isCoachDeepening
+                  ? 'text-[#EAB308]'
+                  : isCoachBoosted
+                  ? 'text-[#4ADE80]'
+                  : 'text-[#C6923A]'
+              }`}
               title={`${
                 displayAnalysis.engineRatingLabel || COACH_ENGINE_RATING_LABEL
-              } 0x88 PVS + 64-bit Zobrist TT + NMP + LMR + Quiescence (${displayAnalysis.searchNodes.toLocaleString()} nodes, ${displayAnalysis.ttHits.toLocaleString()} TT hits in ${displayAnalysis.elapsedMs}ms · Phase ${displayAnalysis.evalBreakdown.gamePhase}/24)`}
+              } 0x88 Focused PVS + 64 MB Zobrist TT + NMP + LMR + Quiescence (${displayAnalysis.searchNodes.toLocaleString()} nodes, ${displayAnalysis.ttHits.toLocaleString()} TT hits in ${displayAnalysis.elapsedMs}ms · Phase ${displayAnalysis.evalBreakdown.gamePhase}/24)`}
             >
-              · {displayAnalysis.engineRatingLabel || COACH_ENGINE_RATING_LABEL} ·{' '}
-              {displayAnalysis.searchDepth}p+Q
+              {(isCoachDeepening || isCoachBoosting) && (
+                <span
+                  aria-hidden="true"
+                  className={`inline-block w-1.5 h-1.5 rounded-full animate-pulse ${
+                    isCoachBoosting ? 'bg-[#38BDF8]' : 'bg-[#EAB308]'
+                  }`}
+                />
+              )}
+              {isCoachBoosting
+                ? `Boosting… ${displayAnalysis.searchDepth}p+Q`
+                : isCoachDeepening
+                ? `Refining… ${displayAnalysis.searchDepth}p+Q`
+                : isCoachBoosted
+                ? `· 3200+ Boost · ${displayAnalysis.searchDepth}p+Q`
+                : `· ${displayAnalysis.engineRatingLabel || COACH_ENGINE_RATING_LABEL} · ${displayAnalysis.searchDepth}p+Q`}
             </span>
           )}
         </div>
@@ -2509,9 +2540,42 @@ export const TacticalCoachPanel: React.FC<{
 
           {/* Section A: At a Glance — Top 3 Recommended Moves with Deep Eval & Win% */}
           <div className="space-y-1.5 shrink-0">
-            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11px] font-mono text-[#A69F91]">
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] font-mono text-[#A69F91]">
               <span>MULTI-PV CANDIDATES (EVAL · WIN%)</span>
-              <span className="text-[#857F72]">Hover preview · Click play</span>
+              <div className="flex items-center gap-2 shrink-0">
+                {onBoostCoachAnalysis && helperAnalysis && (
+                  <button
+                    type="button"
+                    data-testid="coach-go-deeper-btn"
+                    aria-label="Run extended Grandmaster deep search on this position"
+                    disabled={isCoachDeepening || isCoachBoosting || isCoachBoosted}
+                    onClick={onBoostCoachAnalysis}
+                    title={
+                      isCoachBoosted
+                        ? 'Extended 4.2s Grandmaster boost already complete for this position'
+                        : 'Run an extended 4.2s Grandmaster search reusing the 64 MB hash table'
+                    }
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-mono font-bold border transition-colors whitespace-nowrap ${
+                      isCoachBoosting
+                        ? 'bg-[#0EA5E9]/20 border-[#38BDF8]/60 text-[#7DD3FC] cursor-wait'
+                        : isCoachBoosted
+                        ? 'bg-[#16A34A]/15 border-[#22C55E]/40 text-[#4ADE80] cursor-default'
+                        : isCoachDeepening
+                        ? 'bg-[#17201B] border-[#26342C] text-[#6E6A5F] cursor-not-allowed'
+                        : 'bg-[#1D2A22] hover:bg-[#26392E] border-[#C6923A]/60 text-[#F4EFE6] cursor-pointer'
+                    }`}
+                  >
+                    {isCoachBoosting
+                      ? 'Boosting…'
+                      : isCoachBoosted
+                      ? 'Deepened ✓'
+                      : 'Go Deeper'}
+                  </button>
+                )}
+                <span className="text-[#857F72] hidden @[420px]/coach:inline">
+                  Hover · Click play
+                </span>
+              </div>
             </div>
 
             <div

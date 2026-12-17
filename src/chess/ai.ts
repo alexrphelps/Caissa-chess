@@ -96,13 +96,13 @@ export function getSharedFastEngine(): FastSearchEngine {
 }
 
 /**
- * Dedicated Tactical Coach 3000+ engine instance with its own 16 MB Flat TypedArray TT.
- * Completely isolated from the Opponent AI's 64 MB TT, and automatically flushes stale TT scores
- * whenever the user changes their Tactical Coach playstyle tuning knobs.
+ * Dedicated Tactical Coach 3000+ engine instance with its own 64 MB Flat TypedArray TT.
+ * Matches the 3000 AI Opponent's full hash capacity, stays isolated from the Opponent AI's TT,
+ * and automatically flushes stale TT scores whenever the user changes Tactical Coach playstyle knobs.
  */
 export function getCoachFastEngine(weights: EvalWeights): FastSearchEngine {
   if (!coachFastEngine) {
-    coachFastEngine = new FastSearchEngine(new TranspositionTable(16));
+    coachFastEngine = new FastSearchEngine(new TranspositionTable(64));
   }
   const sig = computeEvalWeightsSignature(weights);
   if (lastCoachWeightsSignature !== '' && lastCoachWeightsSignature !== sig) {
@@ -2023,12 +2023,12 @@ export function searchMultiPV(
 ): MultiPVSearchResult {
   const startTimeMs = performance.now();
   const totalPieces = countTotalPieces(state.board);
-  const defaultDepth = totalPieces <= 12 ? 16 : 14;
+  const defaultDepth = totalPieces <= 12 ? 22 : 20;
   const targetDepth =
     options?.maxDepth ?? options?.engineConfig?.maxDepth ?? defaultDepth;
   const maxTimeMs = Math.min(
     MAX_HARD_TIME_LIMIT_MS,
-    options?.maxTimeMs ?? options?.engineConfig?.maxTimeMs ?? 1050
+    options?.maxTimeMs ?? options?.engineConfig?.maxTimeMs ?? 1850
   );
   const multiPvCount = options?.multiPvCount ?? 3;
 
@@ -2077,8 +2077,9 @@ export function searchMultiPV(
   const outcome = fastEngine.search(fastBoard, {
     maxDepth: targetDepth,
     maxTimeMs,
-    softTimeMs: Math.max(40, Math.floor(maxTimeMs * 0.6)),
+    softTimeMs: Math.max(40, Math.floor(maxTimeMs * 0.68)),
     multiPv: Math.max(multiPvCount, 1),
+    focusedMultiPv: true,
     config: clubConfig,
     onInfo: options?.onInfo,
   });
