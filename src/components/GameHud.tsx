@@ -723,7 +723,7 @@ export const TopHeaderBar: React.FC<SharedHudProps> = ({
             onClick={() =>
               handleSetOpenPopover(openPopover === 'history' ? null : 'history')
             }
-            className={`min-w-[104px] sm:min-w-[126px] max-w-[152px] sm:max-w-[168px] h-[44px] px-2.5 sm:px-3 rounded-xl border text-xs font-mono font-medium flex items-center justify-between gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+            className={`min-w-[104px] sm:min-w-[120px] max-w-[138px] sm:max-w-[144px] h-[44px] px-2.5 sm:px-3 rounded-xl border text-xs font-mono font-medium flex items-center justify-between gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
               openPopover === 'history'
                 ? 'bg-[#25352C] border-[#C6923A] text-[#F4EFE6]'
                 : 'bg-[#1D2A23] hover:bg-[#25352C] border-[#34463C] text-[#D6CFC2] hover:text-[#F4EFE6]'
@@ -817,7 +817,7 @@ export const TopHeaderBar: React.FC<SharedHudProps> = ({
                 isEvaluatingDrawOffer
                   ? 'AI is considering your draw offer...'
                   : hasIncomingDrawOffer
-                  ? 'Respond to the incoming draw offer below the board'
+                  ? 'Respond to the draw offer on the board'
                   : canOfferDraw
                   ? gameMode === 'ai'
                     ? 'Offer a draw to the AI [D]'
@@ -847,9 +847,9 @@ export const TopHeaderBar: React.FC<SharedHudProps> = ({
               </span>
               <span>
                 {isEvaluatingDrawOffer ? (
-                  'Evaluating...'
+                  'Eval…'
                 ) : hasIncomingDrawOffer ? (
-                  'Pending'
+                  'Offer'
                 ) : (
                   <>
                     <span className="hidden 2xl:inline">Offer </span>Draw

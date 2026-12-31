@@ -576,22 +576,11 @@ export default function App() {
   const recentWhiteEvalsRef = useRef<number[]>([]);
   const drawEvalAbortRef = useRef<AbortController | null>(null);
 
-  const hasActiveDrawBanner =
-    isEvaluatingDrawOffer ||
-    pendingDrawOffer !== null ||
-    drawDecisionNotice !== null;
-
   const boardGeometry = useMemo(() => {
     const boardColWidth = isDesktopSplit
       ? Math.max(320, arenaSize.width - effectiveCoachWidth - SPLITTER_WIDTH_PX)
       : arenaSize.width;
-    const baseUnderBoardHeight = boardColWidth < 360 ? 128 : 108;
-    const drawBannerReserve = hasActiveDrawBanner
-      ? pendingDrawOffer
-        ? 86
-        : 58
-      : 0;
-    const underBoardStripHeight = baseUnderBoardHeight + drawBannerReserve;
+    const underBoardStripHeight = boardColWidth < 360 ? 128 : 108;
     return computeBoardGridSize({
       availableWidth: boardColWidth,
       availableHeight: arenaSize.height,
@@ -614,8 +603,6 @@ export default function App() {
     effectiveShowEvalBar,
     canUseDesktopSplit,
     lockViewportHeight,
-    hasActiveDrawBanner,
-    pendingDrawOffer,
   ]);
 
   // Draggable Tactical Coach vertical splitter state (high-frequency drag data kept in refs)
@@ -2926,7 +2913,9 @@ export default function App() {
       if (
         gameState.status !== 'playing' ||
         isAIThinking ||
-        pendingPromotion !== null
+        pendingPromotion !== null ||
+        pendingDrawOffer !== null ||
+        isEvaluatingDrawOffer
       ) {
         return;
       }
@@ -2950,6 +2939,8 @@ export default function App() {
       gameState,
       isAIThinking,
       pendingPromotion,
+      pendingDrawOffer,
+      isEvaluatingDrawOffer,
       gameMode,
       playerColor,
       selectedSquare,
@@ -3142,6 +3133,10 @@ export default function App() {
         return;
       }
 
+      if (shellState === 'playing' && pendingDrawOffer !== null) {
+        return;
+      }
+
       if (e.key === 'Escape' || e.key === 'p' || e.key === 'P') {
         if (previewPly !== null) {
           setPreviewPly(null);
@@ -3232,6 +3227,7 @@ export default function App() {
     isBoardCustomizerOpen,
     previewPly,
     pendingPromotion,
+    pendingDrawOffer,
     canUndo,
     drawOfferEligibility.allowed,
     stateStack.length,
@@ -3443,6 +3439,8 @@ export default function App() {
     (retryBlunderSession === null && gameState.status !== 'playing') ||
     isAIThinking ||
     pendingPromotion !== null ||
+    pendingDrawOffer !== null ||
+    isEvaluatingDrawOffer ||
     (retryBlunderSession === null && gameMode === 'ai' && gameState.turn !== playerColor);
 
   return (
@@ -3597,75 +3595,90 @@ export default function App() {
               );
             })()}
 
-            <ChessBoard
-              gameState={displayedGameState}
-              legalMoves={isPreviewingHistory ? [] : legalMoves}
-              selectedSquare={isPreviewingHistory ? null : selectedSquare}
-              pendingPromotion={pendingPromotion}
-              isFlipped={isFlipped}
-              boardRotation={boardRotation}
-              isInteractionDisabled={isBoardLocked}
-              helperMode={isPreviewingHistory ? false : effectiveHelperMode}
-              showBoardSuggestions={effectiveShowBoardSuggestions}
-              isPreviewingHistory={isPreviewingHistory}
-              helperAnalysis={helperAnalysis}
-              highlightedHelperRank={highlightedHelperRank}
-              plannedArrows={plannedArrows}
-              hintPieceSquare={
-                retryBlunderSession?.hintRevealed
-                  ? retryBlunderSession.turningPoint.bestMove.from
-                  : isRatedJourneyGame &&
-                    activeRatedConceptHint?.pieceRevealed &&
-                    activeRatedConceptHint.forPly ===
-                      gameState.moveHistory.length
-                  ? activeRatedConceptHint.pieceSquare
-                  : null
-              }
-              hintDestSquare={
-                retryBlunderSession?.solved
-                  ? retryBlunderSession.turningPoint.bestMove.to
-                  : null
-              }
-              hintArrow={
-                retryBlunderSession?.solved
-                  ? {
-                      from: retryBlunderSession.turningPoint.bestMove.from,
-                      to: retryBlunderSession.turningPoint.bestMove.to,
-                    }
-                  : null
-              }
-              ratedThreatenedPieces={
-                isRatedJourneyGame &&
-                !isPreviewingHistory &&
-                !retryBlunderSession &&
-                ratedDangerRadar.boardHighlights.size > 0
-                  ? ratedDangerRadar.boardHighlights
-                  : null
-              }
-              onSquareClick={handleSquareClick}
-              onMovePiece={(from, to) => {
-                if (!isBoardLocked) {
-                  handleAttemptMove(from, to);
+            <div className="relative shrink-0">
+              <ChessBoard
+                gameState={displayedGameState}
+                legalMoves={isPreviewingHistory ? [] : legalMoves}
+                selectedSquare={isPreviewingHistory ? null : selectedSquare}
+                pendingPromotion={pendingPromotion}
+                isFlipped={isFlipped}
+                boardRotation={boardRotation}
+                isInteractionDisabled={isBoardLocked}
+                helperMode={isPreviewingHistory ? false : effectiveHelperMode}
+                showBoardSuggestions={effectiveShowBoardSuggestions}
+                isPreviewingHistory={isPreviewingHistory}
+                helperAnalysis={helperAnalysis}
+                highlightedHelperRank={highlightedHelperRank}
+                plannedArrows={plannedArrows}
+                hintPieceSquare={
+                  retryBlunderSession?.hintRevealed
+                    ? retryBlunderSession.turningPoint.bestMove.from
+                    : isRatedJourneyGame &&
+                      activeRatedConceptHint?.pieceRevealed &&
+                      activeRatedConceptHint.forPly ===
+                        gameState.moveHistory.length
+                    ? activeRatedConceptHint.pieceSquare
+                    : null
                 }
-              }}
-              onTogglePlannedArrow={handleTogglePlannedArrow}
-              onClearPlannedArrows={handleClearPlannedArrows}
-              onSelectPromotion={handleSelectPromotion}
-              onCancelPromotion={() => setPendingPromotion(null)}
-              hideHelperBox={isRatedJourneyGame || !uiPrefs.showBoardTooltip}
-              boardSizePx={boardGeometry.boardSizePx}
-              maxFitSizePx={boardGeometry.maxFitSizePx}
-              boardTheme={uiPrefs.boardTheme}
-              coordinateStyle={uiPrefs.coordinateStyle}
-              pieceOrientation={uiPrefs.pieceOrientation}
-              perspectiveColor={playerColor}
-              boardScale={uiPrefs.boardScale}
-              isResizable={true}
-              onBoardScaleChange={(nextScale) =>
-                updateUiPrefs({ boardScale: nextScale }, true)
-              }
-              onResetBoardScale={() => updateUiPrefs({ boardScale: 1.0 }, true)}
-            />
+                hintDestSquare={
+                  retryBlunderSession?.solved
+                    ? retryBlunderSession.turningPoint.bestMove.to
+                    : null
+                }
+                hintArrow={
+                  retryBlunderSession?.solved
+                    ? {
+                        from: retryBlunderSession.turningPoint.bestMove.from,
+                        to: retryBlunderSession.turningPoint.bestMove.to,
+                      }
+                    : null
+                }
+                ratedThreatenedPieces={
+                  isRatedJourneyGame &&
+                  !isPreviewingHistory &&
+                  !retryBlunderSession &&
+                  ratedDangerRadar.boardHighlights.size > 0
+                    ? ratedDangerRadar.boardHighlights
+                    : null
+                }
+                onSquareClick={handleSquareClick}
+                onMovePiece={(from, to) => {
+                  if (!isBoardLocked) {
+                    handleAttemptMove(from, to);
+                  }
+                }}
+                onTogglePlannedArrow={handleTogglePlannedArrow}
+                onClearPlannedArrows={handleClearPlannedArrows}
+                onSelectPromotion={handleSelectPromotion}
+                onCancelPromotion={() => setPendingPromotion(null)}
+                hideHelperBox={isRatedJourneyGame || !uiPrefs.showBoardTooltip}
+                boardSizePx={boardGeometry.boardSizePx}
+                maxFitSizePx={boardGeometry.maxFitSizePx}
+                boardTheme={uiPrefs.boardTheme}
+                coordinateStyle={uiPrefs.coordinateStyle}
+                pieceOrientation={uiPrefs.pieceOrientation}
+                perspectiveColor={playerColor}
+                boardScale={uiPrefs.boardScale}
+                isResizable={true}
+                onBoardScaleChange={(nextScale) =>
+                  updateUiPrefs({ boardScale: nextScale }, true)
+                }
+                onResetBoardScale={() => updateUiPrefs({ boardScale: 1.0 }, true)}
+              />
+
+              {/* Board-Centered Draw Offer Popup (Action Required) & Zero-Shift Feedback Overlays */}
+              {gameState.status === 'playing' && (
+                <DrawOfferBanner
+                  pendingOffer={pendingDrawOffer}
+                  isEvaluatingHumanOffer={isEvaluatingDrawOffer}
+                  decisionNotice={drawDecisionNotice}
+                  gameMode={gameMode}
+                  onAcceptOffer={handleAcceptDrawOffer}
+                  onDeclineOffer={handleDeclineDrawOffer}
+                  onDismissNotice={() => setDrawDecisionNotice(null)}
+                />
+              )}
+            </div>
           </div>
 
           {/* Beginner (<1000 Elo) Quiet Blunder Alert Strip during Rated Journey */}
@@ -3718,23 +3731,6 @@ export default function App() {
                 </div>
               </div>
             )}
-
-          {/* Bidirectional Draw Offer / AI Evaluation / Decline Feedback Banner */}
-          {gameState.status === 'playing' && (
-            <DrawOfferBanner
-              pendingOffer={pendingDrawOffer}
-              isEvaluatingHumanOffer={isEvaluatingDrawOffer}
-              decisionNotice={drawDecisionNotice}
-              gameMode={gameMode}
-              frameWidthPx={
-                boardGeometry.frameWidthPx +
-                (effectiveShowEvalBar ? EVAL_BAR_RESERVE_PX : 0)
-              }
-              onAcceptOffer={handleAcceptDrawOffer}
-              onDeclineOffer={handleDeclineDrawOffer}
-              onDismissNotice={() => setDrawDecisionNotice(null)}
-            />
-          )}
 
           <UnderBoardPlayerStrip
             gameState={displayedGameState}
