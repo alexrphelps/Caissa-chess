@@ -16,6 +16,7 @@ interface StatusModalProps {
   isScoringRatedMatch?: boolean;
   ratedScoringProgress?: { completed: number; total: number } | null;
   ratedMatchSummary?: RatedMatchResultSummary | null;
+  drawAgreementNote?: string | null;
   onResume: () => void;
   onNewGame: () => void;
   onReturnToTitle: () => void;
@@ -37,6 +38,7 @@ export const StatusModal: React.FC<StatusModalProps> = ({
   isScoringRatedMatch = false,
   ratedScoringProgress = null,
   ratedMatchSummary = null,
+  drawAgreementNote = null,
   onResume,
   onNewGame,
   onReturnToTitle,
@@ -204,6 +206,12 @@ export const StatusModal: React.FC<StatusModalProps> = ({
     outcomeKicker = 'MANDATORY FIDE DRAW (RULE 9.6.1)';
     outcomeTitle = 'Draw · Fivefold Repetition';
     outcomeReason = 'The exact position occurred 5 times on consecutive or non-consecutive turns (mandatory draw).';
+  } else if (gameState.status === 'draw_agreement') {
+    outcomeKicker = 'FIDE DRAW BY AGREEMENT (½–½)';
+    outcomeTitle = 'Draw by Agreement';
+    outcomeReason =
+      drawAgreementNote ||
+      `Both players agreed to a draw on move ${fullMoves} — the point is split (½–½).`;
   }
 
   return (

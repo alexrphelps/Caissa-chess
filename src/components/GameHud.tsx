@@ -105,6 +105,11 @@ export interface SharedHudProps {
   onOpenBoardCustomizer?: () => void;
   isCoachPanelOpen?: boolean;
   onToggleCoachPanel?: () => void;
+  canOfferDraw?: boolean;
+  drawOfferDisabledReason?: string;
+  isEvaluatingDrawOffer?: boolean;
+  hasIncomingDrawOffer?: boolean;
+  onOfferDraw?: () => void;
   ratedJourneyContext?: {
     playerRating: number;
     playerRd: number;
@@ -182,6 +187,12 @@ export function getStatusBannerText(
       return {
         headline: 'Draw · Fivefold Repetition',
         subline: 'Identical position reached 5 times (FIDE Rule 9.6.1)',
+        tone: 'gameover',
+      };
+    case 'draw_agreement':
+      return {
+        headline: 'Draw by Agreement',
+        subline: 'Both players agreed to split the point (½–½)',
         tone: 'gameover',
       };
     case 'playing':
@@ -355,6 +366,11 @@ export const TopHeaderBar: React.FC<SharedHudProps> = ({
   onOpenBoardCustomizer,
   isCoachPanelOpen = true,
   onToggleCoachPanel,
+  canOfferDraw = false,
+  drawOfferDisabledReason,
+  isEvaluatingDrawOffer = false,
+  hasIncomingDrawOffer = false,
+  onOfferDraw,
   ratedJourneyContext = null,
 }) => {
   const [openPopover, setOpenPopover] = useState<'history' | 'options' | null>(
@@ -528,7 +544,7 @@ export const TopHeaderBar: React.FC<SharedHudProps> = ({
         {/* Zone 2: Turn & Status Banner */}
         <div
           data-testid="game-status-banner"
-          className={`flex-1 min-w-[200px] max-w-[270px] h-[44px] px-3 py-1.5 rounded-xl border flex items-center justify-between gap-2 transition-colors overflow-hidden ${
+          className={`flex-1 min-w-[172px] max-w-[232px] h-[44px] px-3 py-1.5 rounded-xl border flex items-center justify-between gap-2 transition-colors overflow-hidden ${
             statusInfo.tone === 'check'
               ? 'bg-[#3B1818] border-[#EF4444] text-[#FEE2E2]'
               : statusInfo.tone === 'gameover'
@@ -789,6 +805,59 @@ export const TopHeaderBar: React.FC<SharedHudProps> = ({
                 : 'Undo'}
             </span>
           </button>
+
+          {/* Quick Action: Offer Draw (½) */}
+          {onOfferDraw && gameState.status === 'playing' && (
+            <button
+              type="button"
+              data-testid="hud-offer-draw-btn"
+              disabled={!canOfferDraw}
+              onClick={onOfferDraw}
+              title={
+                isEvaluatingDrawOffer
+                  ? 'AI is considering your draw offer...'
+                  : hasIncomingDrawOffer
+                  ? 'Respond to the incoming draw offer below the board'
+                  : canOfferDraw
+                  ? gameMode === 'ai'
+                    ? 'Offer a draw to the AI [D]'
+                    : 'Offer a draw to your opponent [D]'
+                  : drawOfferDisabledReason ?? 'Draw offer temporarily unavailable'
+              }
+              aria-label={
+                isEvaluatingDrawOffer
+                  ? 'Evaluating Draw Offer'
+                  : hasIncomingDrawOffer
+                  ? 'Draw Offered'
+                  : 'Offer Draw'
+              }
+              className={`h-[44px] px-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                hasIncomingDrawOffer
+                  ? 'bg-[#2C2314] border-[#C6923A] text-[#F4EFE6]'
+                  : isEvaluatingDrawOffer
+                  ? 'bg-[#262015] border-[#C6923A]/75 text-[#EADBC8] animate-pulse'
+                  : 'bg-[#212E27] hover:bg-[#2C3D34] hover:border-[#C6923A]/65 disabled:opacity-40 disabled:pointer-events-none border-[#34463C] text-[#EADBC8] hover:text-[#F4EFE6]'
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className="font-mono font-bold text-[#C6923A] text-sm leading-none"
+              >
+                ½
+              </span>
+              <span>
+                {isEvaluatingDrawOffer ? (
+                  'Evaluating...'
+                ) : hasIncomingDrawOffer ? (
+                  'Pending'
+                ) : (
+                  <>
+                    <span className="hidden 2xl:inline">Offer </span>Draw
+                  </>
+                )}
+              </span>
+            </button>
+          )}
 
           {/* Rated Journey Inline Two-Step Resign Control */}
           {ratedJourneyContext && gameState.status === 'playing' && (
@@ -1586,8 +1655,34 @@ export const TopHeaderBar: React.FC<SharedHudProps> = ({
                 </button>
               </div>
 
-              {/* Section 3: Pause, New Game & Main Menu */}
+              {/* Section 3: Pause, Offer Draw, New Game & Main Menu */}
               <div className="pt-2 border-t border-[#26342C] space-y-2">
+                {onOfferDraw && gameState.status === 'playing' && (
+                  <button
+                    type="button"
+                    data-testid="options-offer-draw-btn"
+                    disabled={!canOfferDraw}
+                    onClick={() => {
+                      setOpenPopover(null);
+                      onOfferDraw();
+                    }}
+                    className="w-full h-8 px-3 rounded-lg bg-[#212E27] hover:bg-[#2C3D34] disabled:opacity-45 disabled:pointer-events-none border border-[#C6923A]/55 text-xs font-semibold text-[#EADBC8] hover:text-[#F4EFE6] flex items-center justify-between transition-colors cursor-pointer"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <span aria-hidden="true" className="font-mono font-bold text-[#C6923A]">½</span>
+                      <span>
+                        {isEvaluatingDrawOffer
+                          ? 'AI Evaluating Draw...'
+                          : hasIncomingDrawOffer
+                          ? 'Draw Offer Pending'
+                          : 'Offer Draw'}
+                      </span>
+                    </span>
+                    <span className="text-[10px] font-mono text-[#A69F91]">
+                      [D]
+                    </span>
+                  </button>
+                )}
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"

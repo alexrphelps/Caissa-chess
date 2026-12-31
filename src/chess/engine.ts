@@ -1034,6 +1034,21 @@ export function makeMove(state: GameState, candidateMove: Move): GameState {
 }
 
 /**
+ * Concludes an active game as a FIDE Draw by Agreement (½–½).
+ * Pure and immutable — returns the original state unchanged if the match already ended.
+ */
+export function applyDrawByAgreement(state: GameState): GameState {
+  if (state.status !== 'playing') {
+    return state;
+  }
+  return {
+    ...state,
+    status: 'draw_agreement',
+    winner: 'draw',
+  };
+}
+
+/**
  * Computes material score for White and Black and net balance.
  */
 export function calculateMaterialBalance(board: Board): {

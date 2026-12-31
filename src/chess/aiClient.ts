@@ -385,6 +385,115 @@ export async function computeAIMoveWithCadence(
 }
 
 /**
+ * Runs a fast, focused search in the AI worker to evaluate the current board
+ * from White's perspective when the human offers a draw, paired with a natural
+ * minimum cadence so the AI's response feels deliberate and responsive.
+ */
+export async function evaluatePositionForDrawAsync(
+  state: GameState,
+  difficulty: AIDifficulty,
+  engineConfig?: Partial<ChessEngineConfig>,
+  signal?: AbortSignal
+): Promise<number | null> {
+  if (signal?.aborted || state.status !== 'playing') {
+    return null;
+  }
+
+  const startWallMs = performance.now();
+  const baseDepth = engineConfig?.maxDepth ?? (difficulty === 'novice' ? 2 : 4);
+  const evalConfig: Partial<ChessEngineConfig> = {
+    ...engineConfig,
+    maxDepth: Math.max(3, Math.min(6, baseDepth)),
+    maxTimeMs: Math.min(240, engineConfig?.maxTimeMs ?? 240),
+    enableQuiescence: true,
+    errorProbability: 0,
+    errorMarginCentipawns: 0,
+  };
+
+  const searchResult = await new Promise<AISearchResult | null>((resolve) => {
+    if (signal?.aborted) {
+      resolve(null);
+      return;
+    }
+
+    const worker = getOrCreateWorker();
+    if (!worker) {
+      const timer = window.setTimeout(() => {
+        if (signal?.aborted) {
+          resolve(null);
+          return;
+        }
+        resolve(searchBestAIMove(state, difficulty, Math.random, evalConfig));
+      }, 16);
+      signal?.addEventListener(
+        'abort',
+        () => {
+          window.clearTimeout(timer);
+          resolve(null);
+        },
+        { once: true }
+      );
+      return;
+    }
+
+    const requestId = nextRequestId++;
+    const abortHandler = () => {
+      pendingMoveResolvers.delete(requestId);
+      resolve(null);
+    };
+    signal?.addEventListener('abort', abortHandler, { once: true });
+
+    pendingMoveResolvers.set(requestId, {
+      resolve: (res) => {
+        signal?.removeEventListener('abort', abortHandler);
+        resolve(res);
+      },
+      reject: () => {
+        signal?.removeEventListener('abort', abortHandler);
+        if (signal?.aborted) {
+          resolve(null);
+        } else {
+          resolve(searchBestAIMove(state, difficulty, Math.random, evalConfig));
+        }
+      },
+    });
+
+    const payload: AIWorkerRequest = {
+      type: 'ai_move',
+      requestId,
+      state,
+      difficulty,
+      engineConfig: evalConfig,
+    };
+    worker.postMessage(payload);
+  });
+
+  if (signal?.aborted || !searchResult) {
+    return null;
+  }
+
+  // Smooth human-like consideration beat (~420ms total)
+  const elapsed = performance.now() - startWallMs;
+  const remainingMs = Math.max(0, 420 - elapsed);
+  if (remainingMs > 0) {
+    await new Promise<void>((resolve) => {
+      const timer = window.setTimeout(resolve, remainingMs);
+      signal?.addEventListener(
+        'abort',
+        () => {
+          window.clearTimeout(timer);
+          resolve();
+        },
+        { once: true }
+      );
+    });
+  }
+
+  if (signal?.aborted) return null;
+  return searchResult.score;
+}
+
+/**
  * Executes the Deep 3000+ GM Focused Multi-PV Tactical Coach analysis inside its
  * dedicated Web Worker so the UI stays 60fps responsive and the Coach's 64 MB
  * transposition table stays warm across turns without colliding with the AI worker.

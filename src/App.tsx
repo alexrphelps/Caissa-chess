@@ -9,10 +9,21 @@ import {
   computeAIMoveWithCadence,
   computeDeepCoachAnalysis,
   computeFullGameReviewAsync,
+  evaluatePositionForDrawAsync,
   scoreRatedPlyAsync,
   scoreRemainingRatedPliesAsync,
 } from './chess/aiClient';
 import {
+  ActiveDrawOffer,
+  canHumanOfferDraw,
+  DrawDecisionNotice,
+  DrawOfferHistoryState,
+  evaluateAIDrawOffer,
+  evaluateHumanDrawOffer,
+  INITIAL_DRAW_HISTORY,
+} from './chess/drawOffer';
+import {
+  applyDrawByAgreement,
   canUndoState,
   createInitialGameState,
   generateLegalMoves,
@@ -132,6 +143,7 @@ import {
 } from './chess/pgnTypes';
 import { BoardCustomizerModal } from './components/BoardCustomizerModal';
 import { ChessBoard } from './components/ChessBoard';
+import { DrawOfferBanner } from './components/DrawOfferBanner';
 import { EngineCustomizerModal } from './components/EngineCustomizerModal';
 import { EvalBar } from './components/EvalBar';
 import { GameReviewModal } from './components/GameReviewModal';
@@ -545,11 +557,41 @@ export default function App() {
     return clampCoachPanelWidth(uiPrefs.coachPanelWidth, arenaSize.width);
   }, [isDesktopSplit, uiPrefs.coachPanelWidth, arenaSize.width]);
 
+  // Bidirectional Draw Offer state (Human <-> AI and 2-Player Pass & Play)
+  const [pendingDrawOffer, setPendingDrawOffer] =
+    useState<ActiveDrawOffer | null>(null);
+  const [isEvaluatingDrawOffer, setIsEvaluatingDrawOffer] =
+    useState<boolean>(false);
+  const [drawDecisionNotice, setDrawDecisionNotice] =
+    useState<DrawDecisionNotice | null>(null);
+  const [drawHistory, setDrawHistory] =
+    useState<DrawOfferHistoryState>(INITIAL_DRAW_HISTORY);
+  const [drawAgreementNote, setDrawAgreementNote] = useState<string | null>(
+    null
+  );
+  const drawHistoryRef = useRef<DrawOfferHistoryState>(INITIAL_DRAW_HISTORY);
+  useEffect(() => {
+    drawHistoryRef.current = drawHistory;
+  }, [drawHistory]);
+  const recentWhiteEvalsRef = useRef<number[]>([]);
+  const drawEvalAbortRef = useRef<AbortController | null>(null);
+
+  const hasActiveDrawBanner =
+    isEvaluatingDrawOffer ||
+    pendingDrawOffer !== null ||
+    drawDecisionNotice !== null;
+
   const boardGeometry = useMemo(() => {
     const boardColWidth = isDesktopSplit
       ? Math.max(320, arenaSize.width - effectiveCoachWidth - SPLITTER_WIDTH_PX)
       : arenaSize.width;
-    const underBoardStripHeight = boardColWidth < 360 ? 128 : 108;
+    const baseUnderBoardHeight = boardColWidth < 360 ? 128 : 108;
+    const drawBannerReserve = hasActiveDrawBanner
+      ? pendingDrawOffer
+        ? 86
+        : 58
+      : 0;
+    const underBoardStripHeight = baseUnderBoardHeight + drawBannerReserve;
     return computeBoardGridSize({
       availableWidth: boardColWidth,
       availableHeight: arenaSize.height,
@@ -572,6 +614,8 @@ export default function App() {
     effectiveShowEvalBar,
     canUseDesktopSplit,
     lockViewportHeight,
+    hasActiveDrawBanner,
+    pendingDrawOffer,
   ]);
 
   // Draggable Tactical Coach vertical splitter state (high-frequency drag data kept in refs)
@@ -1149,10 +1193,28 @@ export default function App() {
       aiAbortRef.current.abort();
       aiAbortRef.current = null;
     }
+    if (drawEvalAbortRef.current !== null) {
+      drawEvalAbortRef.current.abort();
+      drawEvalAbortRef.current = null;
+    }
     if (gameOverTimeoutRef.current !== null) {
       window.clearTimeout(gameOverTimeoutRef.current);
       gameOverTimeoutRef.current = null;
     }
+  }, []);
+
+  const resetDrawState = useCallback(() => {
+    if (drawEvalAbortRef.current !== null) {
+      drawEvalAbortRef.current.abort();
+      drawEvalAbortRef.current = null;
+    }
+    setPendingDrawOffer(null);
+    setIsEvaluatingDrawOffer(false);
+    setDrawDecisionNotice(null);
+    setDrawHistory(INITIAL_DRAW_HISTORY);
+    drawHistoryRef.current = INITIAL_DRAW_HISTORY;
+    setDrawAgreementNote(null);
+    recentWhiteEvalsRef.current = [];
   }, []);
 
   // Cleanup any pending timers on unmount
@@ -1540,13 +1602,218 @@ export default function App() {
     ]
   );
 
+  const concludeDrawByAgreement = useCallback(
+    (agreementNote: string) => {
+      if (gameState.status !== 'playing') return;
+      clearPendingTimers();
+      setIsAIThinking(false);
+      setPendingDrawOffer(null);
+      setIsEvaluatingDrawOffer(false);
+      setDrawDecisionNotice(null);
+      setSelectedSquare(null);
+      setPendingPromotion(null);
+      setHighlightedHelperRank(null);
+      setPlannedArrows([]);
+      setPreviewPly(null);
+      setInspectingGameOverBoard(false);
+      setDrawAgreementNote(agreementNote);
+
+      const drawnState = applyDrawByAgreement(gameState);
+      const nextStack = [...stateStack.slice(0, -1), drawnState];
+      setStateStack(nextStack);
+      soundFX.playDrawAgreed();
+
+      if (isRatedJourneyGame) {
+        finalizeRatedMatch(nextStack, 'draw', 'draw');
+      }
+
+      if (gameOverTimeoutRef.current !== null) {
+        window.clearTimeout(gameOverTimeoutRef.current);
+      }
+      gameOverTimeoutRef.current = window.setTimeout(() => {
+        gameOverTimeoutRef.current = null;
+        setShellState('gameover');
+      }, GAME_OVER_MODAL_DELAY_MS);
+    },
+    [
+      gameState,
+      stateStack,
+      clearPendingTimers,
+      isRatedJourneyGame,
+      finalizeRatedMatch,
+    ]
+  );
+
+  const drawOfferEligibility = useMemo(() => {
+    if (isAIThinking) {
+      return {
+        allowed: false,
+        reason: 'Wait for AI to finish its move before offering a draw',
+        pliesRemaining: 0,
+      };
+    }
+    if (retryBlunderSession !== null) {
+      return {
+        allowed: false,
+        reason: 'Exit mistake practice to offer a draw',
+        pliesRemaining: 0,
+      };
+    }
+    return canHumanOfferDraw({
+      gameState,
+      pendingOffer: pendingDrawOffer,
+      history: drawHistory,
+      isEvaluatingOffer: isEvaluatingDrawOffer,
+      isPreviewingHistory,
+    });
+  }, [
+    isAIThinking,
+    retryBlunderSession,
+    gameState,
+    pendingDrawOffer,
+    drawHistory,
+    isEvaluatingDrawOffer,
+    isPreviewingHistory,
+  ]);
+
+  const handleOfferDraw = useCallback(() => {
+    if (!drawOfferEligibility.allowed || gameState.status !== 'playing') {
+      if (drawOfferEligibility.reason) {
+        showToast(drawOfferEligibility.reason);
+      }
+      return;
+    }
+
+    // 2-Player Pass & Play: present draw proposal to the opposing side
+    if (gameMode === 'pass_and_play') {
+      setDrawDecisionNotice(null);
+      soundFX.playDrawOffer();
+      setPendingDrawOffer({
+        initiator: 'human',
+        offeredByColor: gameState.turn,
+        offeredAtPly: gameState.moveHistory.length,
+        fullMoveNumber: gameState.fullMoveNumber,
+        reason: `${
+          gameState.turn === 'w' ? 'White' : 'Black'
+        } proposes ending the match in a draw by mutual agreement.`,
+      });
+      return;
+    }
+
+    // Human vs AI: evaluate the live board in the AI worker before responding
+    drawEvalAbortRef.current?.abort();
+    const controller = new AbortController();
+    drawEvalAbortRef.current = controller;
+
+    setDrawDecisionNotice(null);
+    setIsEvaluatingDrawOffer(true);
+    soundFX.playDrawOffer();
+
+    const targetState = gameState;
+    const aiColor: Color = playerColor === 'w' ? 'b' : 'w';
+
+    evaluatePositionForDrawAsync(
+      targetState,
+      aiDifficulty,
+      engineProfile.config,
+      controller.signal
+    )
+      .then((evalWhiteCp) => {
+        if (controller.signal.aborted) return;
+        if (drawEvalAbortRef.current === controller) {
+          drawEvalAbortRef.current = null;
+        }
+        setIsEvaluatingDrawOffer(false);
+
+        const resolvedEvalCp =
+          evalWhiteCp !== null
+            ? evalWhiteCp
+            : evaluateBoardWhitePerspective(
+                targetState.board,
+                engineProfile.config
+              );
+
+        const decision = evaluateHumanDrawOffer({
+          gameState: targetState,
+          aiColor,
+          aiElo: engineProfile.elo,
+          engineEvalWhiteCp: resolvedEvalCp,
+          isRatedJourney: isRatedJourneyGame,
+        });
+
+        if (decision.accept) {
+          concludeDrawByAgreement(
+            `${decision.reason} (Move ${targetState.fullMoveNumber})`
+          );
+        } else {
+          soundFX.playDrawDeclined();
+          const currentPly = targetState.moveHistory.length;
+          const nextHistory: DrawOfferHistoryState = {
+            ...drawHistoryRef.current,
+            lastHumanDeclinedAtPly: currentPly,
+          };
+          drawHistoryRef.current = nextHistory;
+          setDrawHistory(nextHistory);
+          setDrawDecisionNotice({
+            outcome: 'declined_by_ai',
+            headline: 'Draw Offer Declined ·',
+            reason: decision.reason,
+            ply: currentPly,
+          });
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setIsEvaluatingDrawOffer(false);
+        }
+      });
+  }, [
+    drawOfferEligibility,
+    gameState,
+    gameMode,
+    playerColor,
+    aiDifficulty,
+    engineProfile.config,
+    engineProfile.elo,
+    isRatedJourneyGame,
+    concludeDrawByAgreement,
+    showToast,
+  ]);
+
+  const handleAcceptDrawOffer = useCallback(() => {
+    if (!pendingDrawOffer || gameState.status !== 'playing') return;
+    const note =
+      pendingDrawOffer.initiator === 'ai' && gameMode === 'ai'
+        ? `You accepted the AI's draw offer on move ${gameState.fullMoveNumber}.`
+        : `${
+            pendingDrawOffer.offeredByColor === 'w' ? 'Black' : 'White'
+          } accepted ${
+            pendingDrawOffer.offeredByColor === 'w' ? 'White' : 'Black'
+          }'s draw offer on move ${gameState.fullMoveNumber}.`;
+    concludeDrawByAgreement(note);
+  }, [pendingDrawOffer, gameState, gameMode, concludeDrawByAgreement]);
+
+  const handleDeclineDrawOffer = useCallback(() => {
+    if (!pendingDrawOffer) return;
+    setPendingDrawOffer(null);
+    soundFX.playDrawDeclined();
+    showToast('Draw offer declined — play continues');
+  }, [pendingDrawOffer, showToast]);
+
   const commitMove = useCallback(
-    (move: Move) => {
+    (move: Move): GameState | null => {
       try {
         const stateBefore = gameState;
         const plyIndex = stateStack.length - 1;
         const nextState = makeMove(stateBefore, move);
         const nextStack = [...stateStack, nextState];
+        if (drawEvalAbortRef.current !== null) {
+          drawEvalAbortRef.current.abort();
+          drawEvalAbortRef.current = null;
+        }
+        setIsEvaluatingDrawOffer(false);
+        setPendingDrawOffer(null);
+        setDrawDecisionNotice(null);
         setStateStack(nextStack);
         setSelectedSquare(null);
         setPendingPromotion(null);
@@ -1622,8 +1889,10 @@ export default function App() {
             setShellState('gameover');
           }, GAME_OVER_MODAL_DELAY_MS);
         }
+        return nextState;
       } catch (err) {
         console.error('Failed to commit move:', err);
+        return null;
       }
     },
     [
@@ -1641,6 +1910,7 @@ export default function App() {
   const startNewMatch = useCallback(
     (overrideColor?: Color, overrideMode?: GameMode) => {
       clearPendingTimers();
+      resetDrawState();
       ratedPlyAbortRef.current?.abort();
       ratedFinalizeAbortRef.current?.abort();
       const nextColor = overrideColor ?? playerColor;
@@ -1699,6 +1969,7 @@ export default function App() {
       const oppProfile = createRatedOpponentProfileFromElo(targetElo);
       const side = journeyProfile.nextColor;
       clearPendingTimers();
+      resetDrawState();
       ratedPlyAbortRef.current?.abort();
       ratedFinalizeAbortRef.current?.abort();
       liveRatedScoresRef.current = {};
@@ -1755,6 +2026,7 @@ export default function App() {
     (profileOverride?: RatedJourneyProfile) => {
       const activeProfile = profileOverride ?? journeyProfile;
       clearPendingTimers();
+      resetDrawState();
       ratedPlyAbortRef.current?.abort();
       ratedFinalizeAbortRef.current?.abort();
       liveRatedScoresRef.current = {};
@@ -1812,6 +2084,7 @@ export default function App() {
 
   const handleReturnToTitle = useCallback(() => {
     clearPendingTimers();
+    resetDrawState();
     ratedPlyAbortRef.current?.abort();
     ratedFinalizeAbortRef.current?.abort();
     setIsAIThinking(false);
@@ -1900,6 +2173,7 @@ export default function App() {
   const handleResignRatedMatch = useCallback(() => {
     if (!isRatedJourneyGame || gameState.status !== 'playing') return;
     clearPendingTimers();
+    resetDrawState();
     setIsAIThinking(false);
     setInspectingGameOverBoard(false);
     soundFX.playGameOver(false);
@@ -1962,6 +2236,7 @@ export default function App() {
     (rewindToPly?: number) => {
       if (!isRatedJourneyGame || gameState.status !== 'playing') return;
       clearPendingTimers();
+      resetDrawState();
       setIsAIThinking(false);
 
       const finalStackSnapshot = stateStack;
@@ -2177,6 +2452,7 @@ export default function App() {
           : choice;
 
       clearPendingTimers();
+      resetDrawState();
       ratedPlyAbortRef.current?.abort();
       ratedFinalizeAbortRef.current?.abort();
       liveRatedScoresRef.current = {};
@@ -2359,6 +2635,7 @@ export default function App() {
   const handleLoadSession = useCallback(
     (session: StoredGameSession) => {
       clearPendingTimers();
+      resetDrawState();
       ratedPlyAbortRef.current?.abort();
       ratedFinalizeAbortRef.current?.abort();
       liveRatedScoresRef.current = {};
@@ -2517,7 +2794,46 @@ export default function App() {
       setIsAIThinking(false);
       setLastSearchStats(searchResult);
       if (searchResult.move) {
-        commitMove(searchResult.move);
+        recentWhiteEvalsRef.current = [
+          ...recentWhiteEvalsRef.current.slice(-11),
+          searchResult.score,
+        ];
+        const nextState = commitMove(searchResult.move);
+        if (nextState && nextState.status === 'playing') {
+          const aiColor: Color = playerColor === 'w' ? 'b' : 'w';
+          const proposal = evaluateAIDrawOffer({
+            nextState,
+            aiColor,
+            aiElo: engineProfile.elo,
+            engineEvalWhiteCp: searchResult.score,
+            recentWhiteEvalsCp: recentWhiteEvalsRef.current,
+            history: drawHistoryRef.current,
+            isRatedJourney: isRatedJourneyGame,
+          });
+          if (proposal.shouldOffer) {
+            const nextHistory: DrawOfferHistoryState = {
+              ...drawHistoryRef.current,
+              lastAiOfferAtPly: nextState.moveHistory.length,
+              aiOffersCount: drawHistoryRef.current.aiOffersCount + 1,
+              usedDefensiveOffer:
+                drawHistoryRef.current.usedDefensiveOffer ||
+                proposal.trigger === 'defensive_pressure',
+            };
+            drawHistoryRef.current = nextHistory;
+            setDrawHistory(nextHistory);
+            setPendingDrawOffer({
+              initiator: 'ai',
+              offeredByColor: aiColor,
+              offeredAtPly: nextState.moveHistory.length,
+              fullMoveNumber: nextState.fullMoveNumber,
+              reason: proposal.reason,
+              trigger: proposal.trigger ?? undefined,
+              evalWhiteCp: searchResult.score,
+            });
+            setDrawDecisionNotice(null);
+            soundFX.playDrawOffer();
+          }
+        }
       }
     });
 
@@ -2534,6 +2850,8 @@ export default function App() {
     playerColor,
     aiDifficulty,
     engineProfile.config,
+    engineProfile.elo,
+    isRatedJourneyGame,
     commitMove,
   ]);
 
@@ -2679,9 +2997,29 @@ export default function App() {
     setInspectingGameOverBoard(false);
     setRatedBlunderAlert(null);
     setActiveRatedConceptHint(null);
+    setPendingDrawOffer(null);
+    setIsEvaluatingDrawOffer(false);
+    setDrawDecisionNotice(null);
+    setDrawAgreementNote(null);
     soundFX.playUndo();
 
     const rewoundStack = rewindStateStack(stateStack, gameMode, playerColor);
+    const rewoundPly = Math.max(0, rewoundStack.length - 1);
+    const trimmedDrawHistory: DrawOfferHistoryState = {
+      ...drawHistoryRef.current,
+      lastHumanDeclinedAtPly:
+        drawHistoryRef.current.lastHumanDeclinedAtPly !== null &&
+        drawHistoryRef.current.lastHumanDeclinedAtPly <= rewoundPly
+          ? drawHistoryRef.current.lastHumanDeclinedAtPly
+          : null,
+      lastAiOfferAtPly:
+        drawHistoryRef.current.lastAiOfferAtPly !== null &&
+        drawHistoryRef.current.lastAiOfferAtPly <= rewoundPly
+          ? drawHistoryRef.current.lastAiOfferAtPly
+          : null,
+    };
+    drawHistoryRef.current = trimmedDrawHistory;
+    setDrawHistory(trimmedDrawHistory);
     if (isRatedJourneyGame) {
       const maxValidPly = rewoundStack.length - 1;
       // Preserve a Socratic nudge from the undone move if it had one
@@ -2867,6 +3205,11 @@ export default function App() {
       } else if (e.key === 'End') {
         e.preventDefault();
         setPreviewPly(null);
+      } else if (e.key === 'd' || e.key === 'D') {
+        if (shellState === 'playing' && drawOfferEligibility.allowed) {
+          e.preventDefault();
+          handleOfferDraw();
+        }
       } else if (
         e.key === 'u' ||
         e.key === 'U' ||
@@ -2890,8 +3233,10 @@ export default function App() {
     previewPly,
     pendingPromotion,
     canUndo,
+    drawOfferEligibility.allowed,
     stateStack.length,
     handleUndoMove,
+    handleOfferDraw,
     startNewMatch,
     startRatedJourneyMatch,
     isRatedJourneyGame,
@@ -3187,6 +3532,11 @@ export default function App() {
         onOpenGameReview={handleOpenGameReview}
         onCopyFen={handleCopyCurrentFen}
         onCopyPgn={handleCopyCurrentPgn}
+        canOfferDraw={drawOfferEligibility.allowed}
+        drawOfferDisabledReason={drawOfferEligibility.reason}
+        isEvaluatingDrawOffer={isEvaluatingDrawOffer}
+        hasIncomingDrawOffer={pendingDrawOffer !== null}
+        onOfferDraw={handleOfferDraw}
         ratedJourneyContext={
           isRatedJourneyGame
             ? {
@@ -3368,6 +3718,23 @@ export default function App() {
                 </div>
               </div>
             )}
+
+          {/* Bidirectional Draw Offer / AI Evaluation / Decline Feedback Banner */}
+          {gameState.status === 'playing' && (
+            <DrawOfferBanner
+              pendingOffer={pendingDrawOffer}
+              isEvaluatingHumanOffer={isEvaluatingDrawOffer}
+              decisionNotice={drawDecisionNotice}
+              gameMode={gameMode}
+              frameWidthPx={
+                boardGeometry.frameWidthPx +
+                (effectiveShowEvalBar ? EVAL_BAR_RESERVE_PX : 0)
+              }
+              onAcceptOffer={handleAcceptDrawOffer}
+              onDeclineOffer={handleDeclineDrawOffer}
+              onDismissNotice={() => setDrawDecisionNotice(null)}
+            />
+          )}
 
           <UnderBoardPlayerStrip
             gameState={displayedGameState}
@@ -3717,6 +4084,7 @@ export default function App() {
           isScoringRatedMatch={isScoringRatedMatch}
           ratedScoringProgress={ratedScoringProgress}
           ratedMatchSummary={ratedMatchSummary}
+          drawAgreementNote={drawAgreementNote}
           onResume={() => setShellState('playing')}
           onNewGame={() =>
             isRatedJourneyGame ? startRatedJourneyMatch() : startNewMatch()

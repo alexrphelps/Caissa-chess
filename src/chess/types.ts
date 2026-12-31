@@ -49,7 +49,8 @@ export type GameStatus =
   | 'draw_fifty_move'
   | 'draw_seventy_five_move'
   | 'draw_repetition'
-  | 'draw_fivefold_repetition';
+  | 'draw_fivefold_repetition'
+  | 'draw_agreement';
 
 export type GameMode = 'ai' | 'pass_and_play';
 
